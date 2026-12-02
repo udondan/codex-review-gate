@@ -187,6 +187,7 @@ async function updateReviewStatus({
   number,
   protectedBranches,
   reviewTimeoutMinutes,
+  skipAuthors = [],
   now,
   sleep,
 }) {
@@ -198,6 +199,8 @@ async function updateReviewStatus({
   const headSha = pull.head.sha;
   const baseRef = pull.base.ref;
   const statusContext = `Codex review (${baseRef})`;
+  const author = pull.user?.login ?? '';
+  const skipped = skipAuthors.includes(author.toLowerCase());
   const isCurrent = async () => {
     const latest = await getPull();
     return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
@@ -218,6 +221,16 @@ async function updateReviewStatus({
     });
   };
   try {
+    // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
+    // The author is GitHub's PR author identity, not a value taken from PR content.
+    if (skipped) {
+      const result = {
+        state: 'success',
+        description: `Codex review not required for PRs by ${author}.`,
+      };
+      if (await publish(result)) core.info(result.description);
+      return;
+    }
     if (
       !(await publish({ state: 'pending', description: 'Checking Codex review of this commit.' }))
     )
@@ -277,10 +290,12 @@ export default async function runGate({
   core,
   protectedBranches = ['main'],
   reviewTimeoutMinutes = 0,
+  skipAuthors = [],
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
   reviewTimeoutMinutes = parseReviewTimeoutMinutes(String(reviewTimeoutMinutes));
+  skipAuthors = parseSkipAuthors(Array.isArray(skipAuthors) ? skipAuthors.join(',') : skipAuthors);
   if (context.serverUrl !== 'https://github.com')
     throw new Error(
       'This action supports GitHub.com only; its Codex bot identity is GitHub.com-specific.',
@@ -318,6 +333,7 @@ export default async function runGate({
         number: pr,
         protectedBranches,
         reviewTimeoutMinutes,
+        skipAuthors,
         now,
         sleep,
       }),
@@ -349,4 +365,22 @@ export function parseReviewTimeoutMinutes(value = '0') {
   if (!/^(0|[1-9][0-9]*)$/.test(value) || Number(value) > 60)
     throw new Error('review-timeout-minutes must be an integer from 0 to 60 (0 disables timeout).');
   return Number(value);
+}
+
+// Exact GitHub logins, separated by commas or newlines, e.g. renovate[bot]. Matching is
+// case-insensitive like GitHub logins. Empty (the default) skips no one.
+export function parseSkipAuthors(value = '') {
+  const authors = [
+    ...new Set(
+      value
+        .split(/[\r\n,]+/)
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (authors.some((name) => !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(name)))
+    throw new Error(
+      'skip-authors must contain literal GitHub logins (e.g. renovate[bot]), separated by commas or newlines.',
+    );
+  return authors;
 }

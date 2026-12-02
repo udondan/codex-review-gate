@@ -33,4 +33,6 @@ jobs:
           protected-branches: main
           # Optional: pass after 12 minutes without a verified review. Strict by default.
           # review-timeout-minutes: '12'
+          # Optional: PRs by these logins need no Codex review.
+          # skip-authors: renovate[bot]
           pull-request-number: ${{ inputs.pr }}

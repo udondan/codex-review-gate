@@ -14,6 +14,9 @@ inputs:
   review-timeout-minutes:
     description: Pass without a verified review after this wait (0 disables timeout; maximum 60). Requires the default GitHub Actions token.
     default: '0'
+  skip-authors:
+    description: GitHub logins whose PRs need no Codex review (e.g. renovate[bot]), separated by commas or newlines. Their PRs get a success status immediately.
+    default: ''
   pull-request-number:
     description: PR number for manual runs. Otherwise inferred from the triggering event.
     default: ''
@@ -27,15 +30,16 @@ runs:
         CODEX_GATE_BRANCHES: ${{ inputs.protected-branches }}
         CODEX_GATE_PR: ${{ inputs.pull-request-number }}
         CODEX_GATE_REVIEW_TIMEOUT: ${{ inputs.review-timeout-minutes }}
+        CODEX_GATE_SKIP_AUTHORS: ${{ inputs.skip-authors }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
           const { pathToFileURL } = await import('node:url');
           const { join } = await import('node:path');
           const entry = pathToFileURL(join(process.env.CODEX_GATE_ACTION_PATH, 'src/gate.mjs')).href;
-          const { default: runGate, parseBranches, parseReviewTimeoutMinutes } = await import(entry);
+          const { default: runGate, parseBranches, parseReviewTimeoutMinutes, parseSkipAuthors } = await import(entry);
           const explicitPr = process.env.CODEX_GATE_PR;
           const gateContext = explicitPr
             ? { ...context, repo: context.repo, payload: { ...context.payload, pull_request: undefined, issue: undefined, inputs: { pr: explicitPr } } }
             : context;
-          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT) });
+          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT), skipAuthors: parseSkipAuthors(process.env.CODEX_GATE_SKIP_AUTHORS ?? '') });
