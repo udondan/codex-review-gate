@@ -188,6 +188,7 @@ async function updateReviewStatus({
   protectedBranches,
   reviewTimeoutMinutes,
   skipAuthors = [],
+  skipBranches = [],
   now,
   sleep,
 }) {
@@ -200,7 +201,14 @@ async function updateReviewStatus({
   const baseRef = pull.base.ref;
   const statusContext = `Codex review (${baseRef})`;
   const author = pull.user?.login ?? '';
-  const skipped = skipAuthors.includes(author.toLowerCase());
+  const headRef = pull.head.ref ?? '';
+  // Only branches of this repository count: anyone can name a fork branch the same way.
+  const sameRepo = pull.head.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+  const skipReason = skipAuthors.includes(author.toLowerCase())
+    ? `PRs by ${author}`
+    : sameRepo && skipBranches.includes(headRef)
+      ? `PRs from branch ${headRef}`
+      : null;
   const isCurrent = async () => {
     const latest = await getPull();
     return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
@@ -223,10 +231,10 @@ async function updateReviewStatus({
   try {
     // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
     // The author is GitHub's PR author identity, not a value taken from PR content.
-    if (skipped) {
+    if (skipReason) {
       const result = {
         state: 'success',
-        description: `Codex review not required for PRs by ${author}.`,
+        description: `Codex review not required for ${skipReason}.`,
       };
       if (await publish(result)) core.info(result.description);
       return;
@@ -291,11 +299,15 @@ export default async function runGate({
   protectedBranches = ['main'],
   reviewTimeoutMinutes = 0,
   skipAuthors = [],
+  skipBranches = [],
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
   reviewTimeoutMinutes = parseReviewTimeoutMinutes(String(reviewTimeoutMinutes));
   skipAuthors = parseSkipAuthors(Array.isArray(skipAuthors) ? skipAuthors.join(',') : skipAuthors);
+  skipBranches = parseSkipBranches(
+    Array.isArray(skipBranches) ? skipBranches.join(',') : skipBranches,
+  );
   if (context.serverUrl !== 'https://github.com')
     throw new Error(
       'This action supports GitHub.com only; its Codex bot identity is GitHub.com-specific.',
@@ -334,6 +346,7 @@ export default async function runGate({
         protectedBranches,
         reviewTimeoutMinutes,
         skipAuthors,
+        skipBranches,
         now,
         sleep,
       }),
@@ -383,4 +396,11 @@ export function parseSkipAuthors(value = '') {
       'skip-authors must contain literal GitHub logins (e.g. renovate[bot]), separated by commas or newlines.',
     );
   return authors;
+}
+
+// Exact head branch names of this repository, separated by commas or newlines, e.g. the
+// branch release-please opens its release PRs from. No wildcards. Empty skips no branch.
+export function parseSkipBranches(value = '') {
+  if (!value.trim()) return [];
+  return parseBranches(value);
 }

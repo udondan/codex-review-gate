@@ -11,6 +11,7 @@ import runGate, {
   parseBranches,
   parseReviewTimeoutMinutes,
   parseSkipAuthors,
+  parseSkipBranches,
 } from '../src/gate.mjs';
 
 const HEAD = '2db9380083cb439a58d3e9b0b9631bbfb50394e4';
@@ -57,6 +58,7 @@ function setup({
   protectedBranches = ['dev', 'main'],
   reviewTimeoutMinutes = 0,
   skipAuthors = [],
+  skipBranches = [],
   pull = PULL,
   now = Date.now,
   sleep,
@@ -120,6 +122,7 @@ function setup({
         protectedBranches,
         reviewTimeoutMinutes,
         skipAuthors,
+        skipBranches,
         now,
         sleep,
       }),
@@ -524,6 +527,7 @@ describe('composite action entry point', () => {
   );
   const runAction = (fixture, pr = '', timeout = '0', skip = '') => {
     vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', skip);
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
     vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
     vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
     vi.stubEnv('CODEX_GATE_PR', pr);
@@ -602,6 +606,7 @@ describe('composite action entry point', () => {
     vi.stubEnv('CODEX_GATE_PR', '');
     vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
     vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', 'dependabot[bot]\nrenovate[bot]');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', 'release-please--branches--main');
     await execute(github, context, { info: vi.fn() });
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -928,5 +933,77 @@ describe('skipped authors', () => {
       .mockResolvedValue({ data: { ...renovatePull, head: { sha: OTHER_HEAD } } });
     await fixture.run();
     expect(fixture.api.status).not.toHaveBeenCalled();
+  });
+});
+
+describe('skipped branches', () => {
+  const RELEASE = 'release-please--branches--main';
+  const releasePull = {
+    ...PULL,
+    user: { login: 'maintainer' },
+    head: { sha: HEAD, ref: RELEASE, repo: { full_name: 'example/game' } },
+  };
+
+  it('accepts literal branch names and defaults to none', () => {
+    expect(parseSkipBranches('')).toEqual([]);
+    expect(parseSkipBranches(`${RELEASE}, other`)).toEqual([RELEASE, 'other']);
+    expect(() => parseSkipBranches('release-*')).toThrow('literal branch names');
+  });
+
+  it('publishes success without review evidence for a configured head branch', async () => {
+    const fixture = setup({ comments: [], skipBranches: [RELEASE], pull: releasePull });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenCalledTimes(1);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: `Codex review not required for PRs from branch ${RELEASE}.`,
+      }),
+    );
+  });
+
+  it('never skips a same-named branch from a fork', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [RELEASE],
+      pull: { ...releasePull, head: { ...releasePull.head, repo: { full_name: 'someone/game' } } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('matches branch names exactly', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [RELEASE],
+      pull: { ...releasePull, head: { ...releasePull.head, ref: `${RELEASE}-2` } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('wires the skip-branches input into the action', async () => {
+    const fixture = setup({ comments: [] });
+    fixture.api.pull.mockResolvedValue({ data: { ...releasePull, base: { ref: 'develop' } } });
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', RELEASE);
+    const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
+    const execute = compileFunction(
+      `return (async () => { ${action.runs.steps[0].with.script} })()`,
+      ['github', 'context', 'core'],
+      { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
+    );
+    await execute(fixture.github, fixture.context, { info: vi.fn() });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success', context: 'Codex review (develop)' }),
+    );
   });
 });
