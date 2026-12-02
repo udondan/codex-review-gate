@@ -20,6 +20,9 @@ inputs:
   skip-branches:
     description: Head branch names of this repository whose PRs need no Codex review (e.g. release-please--branches--main), separated by commas or newlines. No wildcards. PRs from forks never match.
     default: ''
+  skip-labels:
+    description: Labels that let a PR pass without a Codex review (e.g. skip-codex-review), separated by commas or newlines. Add labeled and unlabeled to the pull_request_target types so changes take effect.
+    default: ''
   pull-request-number:
     description: PR number for manual runs. Otherwise inferred from the triggering event.
     default: ''
@@ -35,15 +38,16 @@ runs:
         CODEX_GATE_REVIEW_TIMEOUT: ${{ inputs.review-timeout-minutes }}
         CODEX_GATE_SKIP_AUTHORS: ${{ inputs.skip-authors }}
         CODEX_GATE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
+        CODEX_GATE_SKIP_LABELS: ${{ inputs.skip-labels }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
           const { pathToFileURL } = await import('node:url');
           const { join } = await import('node:path');
           const entry = pathToFileURL(join(process.env.CODEX_GATE_ACTION_PATH, 'src/gate.mjs')).href;
-          const { default: runGate, parseBranches, parseReviewTimeoutMinutes, parseSkipAuthors, parseSkipBranches } = await import(entry);
+          const { default: runGate, parseBranches, parseReviewTimeoutMinutes, parseSkipAuthors, parseSkipBranches, parseSkipLabels } = await import(entry);
           const explicitPr = process.env.CODEX_GATE_PR;
           const gateContext = explicitPr
             ? { ...context, repo: context.repo, payload: { ...context.payload, pull_request: undefined, issue: undefined, inputs: { pr: explicitPr } } }
             : context;
-          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT), skipAuthors: parseSkipAuthors(process.env.CODEX_GATE_SKIP_AUTHORS ?? ''), skipBranches: parseSkipBranches(process.env.CODEX_GATE_SKIP_BRANCHES ?? '') });
+          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT), skipAuthors: parseSkipAuthors(process.env.CODEX_GATE_SKIP_AUTHORS ?? ''), skipBranches: parseSkipBranches(process.env.CODEX_GATE_SKIP_BRANCHES ?? ''), skipLabels: parseSkipLabels(process.env.CODEX_GATE_SKIP_LABELS ?? '') });

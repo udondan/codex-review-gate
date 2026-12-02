@@ -35,6 +35,7 @@ For an immutable installation, replace the release tag with its full commit SHA 
 | `review-timeout-minutes` | `0` (strict)          | Optionally pass without a verified review after 1–60 minutes. Requires the default GitHub Actions token. |
 | `skip-authors`           | empty                 | GitHub logins whose PRs need no Codex review, e.g. `renovate[bot]`. See below.                           |
 | `skip-branches`          | empty                 | Head branches of this repository whose PRs need no Codex review. See below.                              |
+| `skip-labels`            | empty                 | Labels that let a single PR pass without a Codex review. See below.                                      |
 | `pull-request-number`    | Inferred from event   | Explicit PR number for a manual run. The example supplies its `pr` input.                                |
 | `github-token`           | `${{ github.token }}` | Repository token with the permissions below. The default GitHub Actions token is sufficient.             |
 
@@ -74,6 +75,18 @@ skip-branches: release-please--branches--main
 ```
 
 Only branches of the repository itself match, exact and without wildcards. A PR from a fork never matches, even with the same branch name. The same bypass warning applies: anyone who can push to that branch can merge without a Codex review.
+
+### Skipping by label
+
+To let a single PR pass without a Codex review, add a label to it:
+
+```yaml
+skip-labels: skip-codex-review
+```
+
+Label names match case-insensitively, like GitHub labels. Add `labeled` and `unlabeled` to the `pull_request_target` types (the example workflow does), so adding or removing the label updates the status right away. Removing the label makes the PR wait for a review again.
+
+Only people with triage or write access can label PRs, so outside contributors cannot skip the review themselves. Anyone who can label can bypass it, though.
 
 ## Optional review timeout
 

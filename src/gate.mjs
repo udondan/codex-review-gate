@@ -189,6 +189,7 @@ async function updateReviewStatus({
   reviewTimeoutMinutes,
   skipAuthors = [],
   skipBranches = [],
+  skipLabels = [],
   now,
   sleep,
 }) {
@@ -209,6 +210,9 @@ async function updateReviewStatus({
     : sameRepo && skipBranches.includes(headRef)
       ? `PRs from branch ${headRef}`
       : null;
+  const skipLabel = (pull.labels ?? [])
+    .map((label) => label.name ?? '')
+    .find((name) => skipLabels.includes(name.toLowerCase()));
   const isCurrent = async () => {
     const latest = await getPull();
     return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
@@ -231,10 +235,12 @@ async function updateReviewStatus({
   try {
     // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
     // The author is GitHub's PR author identity, not a value taken from PR content.
-    if (skipReason) {
+    if (skipReason || skipLabel) {
       const result = {
         state: 'success',
-        description: `Codex review not required for ${skipReason}.`,
+        description: skipReason
+          ? `Codex review not required for ${skipReason}.`
+          : `Codex review skipped by label ${skipLabel}.`,
       };
       if (await publish(result)) core.info(result.description);
       return;
@@ -300,6 +306,7 @@ export default async function runGate({
   reviewTimeoutMinutes = 0,
   skipAuthors = [],
   skipBranches = [],
+  skipLabels = [],
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
@@ -308,6 +315,7 @@ export default async function runGate({
   skipBranches = parseSkipBranches(
     Array.isArray(skipBranches) ? skipBranches.join(',') : skipBranches,
   );
+  skipLabels = parseSkipLabels(Array.isArray(skipLabels) ? skipLabels.join('\n') : skipLabels);
   if (context.serverUrl !== 'https://github.com')
     throw new Error(
       'This action supports GitHub.com only; its Codex bot identity is GitHub.com-specific.',
@@ -347,6 +355,7 @@ export default async function runGate({
         reviewTimeoutMinutes,
         skipAuthors,
         skipBranches,
+        skipLabels,
         now,
         sleep,
       }),
@@ -403,4 +412,20 @@ export function parseSkipAuthors(value = '') {
 export function parseSkipBranches(value = '') {
   if (!value.trim()) return [];
   return parseBranches(value);
+}
+
+// Label names, one per line or separated by commas, matched case-insensitively like GitHub
+// labels. Empty skips no label. Spaces inside a name are kept.
+export function parseSkipLabels(value = '') {
+  const labels = [
+    ...new Set(
+      value
+        .split(/[\r\n,]+/)
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (labels.some((name) => name.length > 50))
+    throw new Error('skip-labels must contain label names of at most 50 characters.');
+  return labels;
 }

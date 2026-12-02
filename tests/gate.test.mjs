@@ -12,6 +12,7 @@ import runGate, {
   parseReviewTimeoutMinutes,
   parseSkipAuthors,
   parseSkipBranches,
+  parseSkipLabels,
 } from '../src/gate.mjs';
 
 const HEAD = '2db9380083cb439a58d3e9b0b9631bbfb50394e4';
@@ -59,6 +60,7 @@ function setup({
   reviewTimeoutMinutes = 0,
   skipAuthors = [],
   skipBranches = [],
+  skipLabels = [],
   pull = PULL,
   now = Date.now,
   sleep,
@@ -123,6 +125,7 @@ function setup({
         reviewTimeoutMinutes,
         skipAuthors,
         skipBranches,
+        skipLabels,
         now,
         sleep,
       }),
@@ -528,6 +531,7 @@ describe('composite action entry point', () => {
   const runAction = (fixture, pr = '', timeout = '0', skip = '') => {
     vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', skip);
     vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
+    vi.stubEnv('CODEX_GATE_SKIP_LABELS', '');
     vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
     vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
     vi.stubEnv('CODEX_GATE_PR', pr);
@@ -995,6 +999,71 @@ describe('skipped branches', () => {
     vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
     vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
     vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', RELEASE);
+    const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
+    const execute = compileFunction(
+      `return (async () => { ${action.runs.steps[0].with.script} })()`,
+      ['github', 'context', 'core'],
+      { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
+    );
+    await execute(fixture.github, fixture.context, { info: vi.fn() });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success', context: 'Codex review (develop)' }),
+    );
+  });
+});
+
+describe('skipped labels', () => {
+  const labeled = (...names) => ({ ...PULL, labels: names.map((name) => ({ name })) });
+
+  it('accepts label names with spaces and defaults to none', () => {
+    expect(parseSkipLabels('')).toEqual([]);
+    expect(parseSkipLabels('skip-codex-review\nNo Review Needed')).toEqual([
+      'skip-codex-review',
+      'no review needed',
+    ]);
+    expect(() => parseSkipLabels('x'.repeat(51))).toThrow('skip-labels');
+  });
+
+  it('publishes success when the PR carries a configured label', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex-review'],
+      pull: labeled('bug', 'Skip-Codex-Review'),
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenCalledTimes(1);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: 'Codex review skipped by label Skip-Codex-Review.',
+      }),
+    );
+  });
+
+  it('still requires a review when no configured label is present', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex-review'],
+      pull: labeled('bug'),
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('wires the skip-labels input into the action', async () => {
+    const fixture = setup({ comments: [] });
+    fixture.api.pull.mockResolvedValue({
+      data: { ...labeled('skip-codex-review'), base: { ref: 'develop' } },
+    });
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
+    vi.stubEnv('CODEX_GATE_SKIP_LABELS', 'skip-codex-review');
     const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
     const execute = compileFunction(
       `return (async () => { ${action.runs.steps[0].with.script} })()`,
