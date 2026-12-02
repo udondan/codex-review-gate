@@ -23,6 +23,8 @@ export async function reviewDecision({
   number,
   headSha,
   protectedBranches = ['main'],
+  baseRef,
+  acceptRebasedReviews = false,
 }) {
   const openPulls = await github.paginate(github.rest.pulls.list, {
     owner,
@@ -78,7 +80,9 @@ export async function reviewDecision({
   if (summaries.length !== 1) return waiting;
   const summary = summaries[0];
   const review = completedReview(summary.body);
-  if (!review || !headSha.startsWith(review.commit)) return waiting;
+  if (!review) return waiting;
+  const sameCommit = headSha.startsWith(review.commit);
+  if (!sameCommit && !(acceptRebasedReviews && baseRef)) return waiting;
 
   // Repository writers can edit someone else's comment. Verify its last editor too.
   const { node } = await github.graphql(
@@ -94,7 +98,38 @@ export async function reviewDecision({
   }
   // Resolve the abbreviation through GitHub instead of trusting a prefix match alone.
   const { data: commit } = await github.rest.repos.getCommit({ owner, repo, ref: review.commit });
-  if (commit.sha !== headSha) return waiting;
+  const reviewedSha = commit.sha;
+  let rebased = false;
+  if (reviewedSha !== headSha) {
+    if (sameCommit || !acceptRebasedReviews || !baseRef) return waiting;
+    // A rebase onto the target branch creates a new head commit with the same changes.
+    // Accept the earlier review only if the PR's own changes are identical.
+    const [reviewed, current] = await Promise.all([
+      pullChanges({ github, owner, repo, baseRef, sha: reviewedSha }),
+      pullChanges({ github, owner, repo, baseRef, sha: headSha }),
+    ]);
+    if (reviewed === null || current === null || reviewed !== current) {
+      const marker = requestMarker(headSha);
+      // Someone may already have asked for a review of the new head by hand.
+      const { data: head } = await github.rest.repos.getCommit({ owner, repo, ref: headSha });
+      const headDate = Date.parse(head.commit?.committer?.date ?? '');
+      const requested = comments.some(
+        (comment) =>
+          comment.body?.includes(marker) ||
+          (comment.user?.id !== CODEX_BOT_ID &&
+            /@codex\s+review\b/i.test(comment.body ?? '') &&
+            Number.isFinite(headDate) &&
+            Date.parse(comment.created_at) >= headDate),
+      );
+      return {
+        ...waiting,
+        changed: true,
+        requested,
+        description: 'Changes differ from the reviewed commit. Waiting for a new Codex review.',
+      };
+    }
+    rebased = true;
+  }
 
   const requests = comments.filter(
     (comment) => comment.user?.id !== CODEX_BOT_ID && /@codex\s+review\b/i.test(comment.body ?? ''),
@@ -125,7 +160,7 @@ export async function reviewDecision({
   const submitted = reviews.some(
     (item) =>
       item.user?.id === CODEX_BOT_ID &&
-      item.commit_id === headSha &&
+      item.commit_id === reviewedSha &&
       ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(item.state) &&
       item.submitted_at,
   );
@@ -140,9 +175,39 @@ export async function reviewDecision({
   if (!submitted && !thumbsUp) return { ...waiting, retry: true };
   return {
     state: 'success',
-    description: 'Codex reviewed this commit. All review threads must also be resolved.',
+    description: rebased
+      ? 'Codex reviewed an earlier commit with the same changes. Review threads must be resolved.'
+      : 'Codex reviewed this commit. All review threads must also be resolved.',
     target_url: summary.html_url,
   };
+}
+
+export const requestMarker = (sha) => `<!-- codex-review-gate: review requested for ${sha} -->`;
+
+// The changes a PR head brings relative to its merge base with the target branch, in a
+// form that survives a rebase: hunk line numbers are dropped, everything else is kept.
+// Returns null when GitHub cannot show the full comparison, so callers fail closed.
+export async function pullChanges({ github, owner, repo, baseRef, sha }) {
+  const { data } = await github.rest.repos.compareCommitsWithBasehead({
+    owner,
+    repo,
+    basehead: `${baseRef}...${sha}`,
+    per_page: 100,
+  });
+  const files = data.files ?? [];
+  if (files.length >= 300 || (data.total_commits ?? 0) > 250) return null;
+  return JSON.stringify(
+    files
+      .map((file) => [
+        file.filename,
+        file.previous_filename ?? '',
+        file.status,
+        file.patch === undefined
+          ? `blob:${file.sha}`
+          : file.patch.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, '@@'),
+      ])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+  );
 }
 
 // A GitHub-created status timestamp survives workflow cancellation/reruns and is
@@ -190,6 +255,8 @@ async function updateReviewStatus({
   skipAuthors = [],
   skipBranches = [],
   skipLabels = [],
+  acceptRebasedReviews = false,
+  requester = null,
   now,
   sleep,
 }) {
@@ -259,7 +326,25 @@ async function updateReviewStatus({
         number,
         headSha,
         protectedBranches,
+        baseRef,
+        acceptRebasedReviews,
       });
+      if (decision.changed && requester && !decision.requested) {
+        // Codex ignores review requests from bots, so this uses the consumer's user token.
+        // The marker makes the request idempotent per head commit.
+        if (!(await isCurrent())) return;
+        await requester.rest.issues.createComment({
+          owner,
+          repo,
+          issue_number: number,
+          body: `@codex review\n\n${requestMarker(headSha)}`,
+        });
+        decision = {
+          ...decision,
+          requested: true,
+          description: 'Changes differ from the reviewed commit. Requested a new Codex review.',
+        };
+      }
       if (reviewTimeoutMinutes > 0 && decision.reason === 'WAITING_FOR_REVIEW') {
         startedAt ??= await waitStartedAt({
           github,
@@ -307,6 +392,8 @@ export default async function runGate({
   skipAuthors = [],
   skipBranches = [],
   skipLabels = [],
+  acceptRebasedReviews = false,
+  requester = null,
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
@@ -356,6 +443,8 @@ export default async function runGate({
         skipAuthors,
         skipBranches,
         skipLabels,
+        acceptRebasedReviews,
+        requester,
         now,
         sleep,
       }),
@@ -428,4 +517,11 @@ export function parseSkipLabels(value = '') {
   if (labels.some((name) => name.length > 50))
     throw new Error('skip-labels must contain label names of at most 50 characters.');
   return labels;
+}
+
+export function parseBoolean(name, value = 'false') {
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false' || normalized === '') return false;
+  throw new Error(`${name} must be true or false.`);
 }

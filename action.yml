@@ -23,6 +23,12 @@ inputs:
   skip-labels:
     description: Labels that let a PR pass without a Codex review (e.g. skip-codex-review), separated by commas or newlines. Add labeled and unlabeled to the pull_request_target types so changes take effect.
     default: ''
+  accept-rebased-reviews:
+    description: Accept a Codex review of an earlier commit when the PR's changes are unchanged, e.g. after a rebase onto the target branch.
+    default: 'false'
+  review-request-token:
+    description: User token that comments "@codex review" when the changes differ from the reviewed commit. Codex ignores requests from bots. Leave empty to never request.
+    default: ''
   pull-request-number:
     description: PR number for manual runs. Otherwise inferred from the triggering event.
     default: ''
@@ -39,15 +45,17 @@ runs:
         CODEX_GATE_SKIP_AUTHORS: ${{ inputs.skip-authors }}
         CODEX_GATE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
         CODEX_GATE_SKIP_LABELS: ${{ inputs.skip-labels }}
+        CODEX_GATE_ACCEPT_REBASED: ${{ inputs.accept-rebased-reviews }}
+        CODEX_GATE_REQUEST_TOKEN: ${{ inputs.review-request-token }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
           const { pathToFileURL } = await import('node:url');
           const { join } = await import('node:path');
           const entry = pathToFileURL(join(process.env.CODEX_GATE_ACTION_PATH, 'src/gate.mjs')).href;
-          const { default: runGate, parseBranches, parseReviewTimeoutMinutes, parseSkipAuthors, parseSkipBranches, parseSkipLabels } = await import(entry);
+          const { default: runGate, parseBranches, parseReviewTimeoutMinutes, parseSkipAuthors, parseSkipBranches, parseSkipLabels, parseBoolean } = await import(entry);
           const explicitPr = process.env.CODEX_GATE_PR;
           const gateContext = explicitPr
             ? { ...context, repo: context.repo, payload: { ...context.payload, pull_request: undefined, issue: undefined, inputs: { pr: explicitPr } } }
             : context;
-          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT), skipAuthors: parseSkipAuthors(process.env.CODEX_GATE_SKIP_AUTHORS ?? ''), skipBranches: parseSkipBranches(process.env.CODEX_GATE_SKIP_BRANCHES ?? ''), skipLabels: parseSkipLabels(process.env.CODEX_GATE_SKIP_LABELS ?? '') });
+          await runGate({ github, context: gateContext, core, protectedBranches: parseBranches(process.env.CODEX_GATE_BRANCHES), reviewTimeoutMinutes: parseReviewTimeoutMinutes(process.env.CODEX_GATE_REVIEW_TIMEOUT), skipAuthors: parseSkipAuthors(process.env.CODEX_GATE_SKIP_AUTHORS ?? ''), skipBranches: parseSkipBranches(process.env.CODEX_GATE_SKIP_BRANCHES ?? ''), skipLabels: parseSkipLabels(process.env.CODEX_GATE_SKIP_LABELS ?? ''), acceptRebasedReviews: parseBoolean('accept-rebased-reviews', process.env.CODEX_GATE_ACCEPT_REBASED ?? 'false'), requester: process.env.CODEX_GATE_REQUEST_TOKEN ? getOctokit(process.env.CODEX_GATE_REQUEST_TOKEN) : null });

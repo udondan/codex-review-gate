@@ -36,6 +36,8 @@ For an immutable installation, replace the release tag with its full commit SHA 
 | `skip-authors`           | empty                 | GitHub logins whose PRs need no Codex review, e.g. `renovate[bot]`. See below.                           |
 | `skip-branches`          | empty                 | Head branches of this repository whose PRs need no Codex review. See below.                              |
 | `skip-labels`            | empty                 | Labels that let a single PR pass without a Codex review. See below.                                      |
+| `accept-rebased-reviews` | `false`               | Accept a review of an earlier commit when the PR's changes are unchanged. See below.                     |
+| `review-request-token`   | empty                 | User token that requests a new review when the changes differ. See below.                                |
 | `pull-request-number`    | Inferred from event   | Explicit PR number for a manual run. The example supplies its `pr` input.                                |
 | `github-token`           | `${{ github.token }}` | Repository token with the permissions below. The default GitHub Actions token is sufficient.             |
 
@@ -87,6 +89,19 @@ skip-labels: skip-codex-review
 Label names match case-insensitively, like GitHub labels. Add `labeled` and `unlabeled` to the `pull_request_target` types (the example workflow does), so adding or removing the label updates the status right away. Removing the label makes the PR wait for a review again.
 
 Only people with triage or write access can label PRs, so outside contributors cannot skip the review themselves. Anyone who can label can bypass it, though.
+
+## Rebased pull requests
+
+Rebasing a PR onto its target branch creates a new head commit, so a strict gate needs a fresh Codex review after every rebase, even when the PR's own changes are the same. With `accept-rebased-reviews: true`, the gate compares the changes of the reviewed commit and of the current head, each against its merge base with the target branch. If they are identical apart from shifted line numbers, the earlier review counts: “Codex reviewed an earlier commit with the same changes.”
+
+If the changes differ, for example after resolving a conflict, the PR waits for a new review. Set `review-request-token` to a user token (for example a fine-grained personal access token with pull request write access, stored as a secret) and the gate comments `@codex review` once per head commit. A bot token does not work, because Codex ignores requests from bots. No request is made when someone already asked for a review after the head commit.
+
+```yaml
+accept-rebased-reviews: true
+review-request-token: ${{ secrets.CODEX_REVIEW_REQUEST_TOKEN }}
+```
+
+Codex does not see how the unchanged PR interacts with new commits on the target branch. Keep your tests required.
 
 ## Optional review timeout
 

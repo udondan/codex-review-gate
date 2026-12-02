@@ -13,6 +13,8 @@ import runGate, {
   parseSkipAuthors,
   parseSkipBranches,
   parseSkipLabels,
+  parseBoolean,
+  requestMarker,
 } from '../src/gate.mjs';
 
 const HEAD = '2db9380083cb439a58d3e9b0b9631bbfb50394e4';
@@ -532,6 +534,8 @@ describe('composite action entry point', () => {
     vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', skip);
     vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
     vi.stubEnv('CODEX_GATE_SKIP_LABELS', '');
+    vi.stubEnv('CODEX_GATE_ACCEPT_REBASED', 'false');
+    vi.stubEnv('CODEX_GATE_REQUEST_TOKEN', '');
     vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
     vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
     vi.stubEnv('CODEX_GATE_PR', pr);
@@ -1074,5 +1078,206 @@ describe('skipped labels', () => {
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'success', context: 'Codex review (develop)' }),
     );
+  });
+});
+
+describe('rebased reviews', () => {
+  const OLD_ROW_BODY = BODY.replace('`2db9380`', '`aa59380`');
+  const OLD_SUMMARY = { ...SUMMARY, body: OLD_ROW_BODY };
+  const PATCH = (start) => `@@ -${start},3 +${start},4 @@\n a\n+b\n c`;
+  const HEAD_DATE = '2026-09-15T10:00:00Z';
+
+  function rebaseFixture({
+    oldPatch = PATCH(10),
+    newPatch = PATCH(42),
+    comments = [OLD_SUMMARY],
+    accept = true,
+    requester = null,
+    files,
+  } = {}) {
+    const fixture = setup({ comments, reactions: [THUMB] });
+    fixture.api.commit.mockImplementation(({ ref }) =>
+      Promise.resolve({
+        data:
+          ref === 'aa59380'
+            ? { sha: OTHER_HEAD }
+            : { sha: HEAD, commit: { committer: { date: HEAD_DATE } } },
+      }),
+    );
+    fixture.api.compare = vi.fn(({ basehead }) =>
+      Promise.resolve({
+        data: {
+          total_commits: 1,
+          files: files ?? [
+            {
+              filename: 'src/a.rs',
+              status: 'modified',
+              patch: basehead.endsWith(OTHER_HEAD) ? oldPatch : newPatch,
+            },
+          ],
+        },
+      }),
+    );
+    fixture.github.rest.repos.compareCommitsWithBasehead = fixture.api.compare;
+    const run = () =>
+      runGate({
+        github: fixture.github,
+        context: fixture.context,
+        core: { info: vi.fn() },
+        protectedBranches: ['dev', 'main'],
+        acceptRebasedReviews: accept,
+        requester,
+        sleep: () => Promise.resolve(),
+      });
+    return { ...fixture, run };
+  }
+  const requesterMock = () => ({
+    rest: { issues: { createComment: vi.fn().mockResolvedValue({ data: {} }) } },
+  });
+
+  it('parses the boolean option strictly', () => {
+    expect(parseBoolean('x', 'true')).toBe(true);
+    expect(parseBoolean('x', '')).toBe(false);
+    expect(() => parseBoolean('accept-rebased-reviews', 'yes')).toThrow('accept-rebased-reviews');
+  });
+
+  it('accepts the review of an earlier commit when only hunk positions moved', async () => {
+    const fixture = rebaseFixture();
+    await fixture.run();
+    expect(fixture.api.compare).toHaveBeenCalledWith(
+      expect.objectContaining({ basehead: `dev...${HEAD}` }),
+    );
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sha: HEAD,
+        state: 'success',
+        description: expect.stringContaining('earlier commit with the same changes'),
+      }),
+    );
+  });
+
+  it('keeps waiting for an earlier commit when the option is off', async () => {
+    const fixture = rebaseFixture({ accept: false });
+    await fixture.run();
+    expect(fixture.api.compare).not.toHaveBeenCalled();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('waits for a new review when the changes differ', async () => {
+    const fixture = rebaseFixture({ newPatch: `@@ -42,3 +42,4 @@\n a\n+changed\n c` });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'pending',
+        description: 'Changes differ from the reviewed commit. Waiting for a new Codex review.',
+      }),
+    );
+  });
+
+  it('fails closed when GitHub cannot show the full comparison', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => ({
+      filename: `f${i}`,
+      status: 'added',
+      patch: '+x',
+    }));
+    const fixture = rebaseFixture({ files: many });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('requests a new review once with the user token when the changes differ', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledWith({
+      owner: 'example',
+      repo: 'game',
+      issue_number: 3,
+      body: `@codex review\n\n${requestMarker(HEAD)}`,
+    });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'pending',
+        description: 'Changes differ from the reviewed commit. Requested a new Codex review.',
+      }),
+    );
+  });
+
+  it('does not request again when the marker for this head exists', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({
+      newPatch: '@@ -1 +1 @@\n+other',
+      requester,
+      comments: [
+        OLD_SUMMARY,
+        { id: 7, user: { id: 5 }, body: `@codex review\n\n${requestMarker(HEAD)}` },
+      ],
+    });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('does not request when someone asked for a review after the head commit', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({
+      newPatch: '@@ -1 +1 @@\n+other',
+      requester,
+      comments: [
+        OLD_SUMMARY,
+        { id: 8, user: { id: 5 }, body: '@codex review', created_at: '2026-09-15T10:05:00Z' },
+      ],
+    });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('still requests when the only manual request predates the head commit', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({
+      newPatch: '@@ -1 +1 @@\n+other',
+      requester,
+      comments: [
+        OLD_SUMMARY,
+        { id: 8, user: { id: 5 }, body: '@codex review', created_at: '2026-09-15T09:00:00Z' },
+      ],
+    });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+  });
+
+  it('never requests a review for unchanged rebases', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ requester });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('wires both inputs into the action', async () => {
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other' });
+    fixture.api.pull.mockResolvedValue({ data: { ...PULL, base: { ref: 'develop' } } });
+    const requester = requesterMock();
+    const getOctokit = vi.fn(() => requester);
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
+    vi.stubEnv('CODEX_GATE_SKIP_LABELS', '');
+    vi.stubEnv('CODEX_GATE_ACCEPT_REBASED', 'true');
+    vi.stubEnv('CODEX_GATE_REQUEST_TOKEN', 'user-token');
+    const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
+    const execute = compileFunction(
+      `return (async () => { ${action.runs.steps[0].with.script} })()`,
+      ['github', 'context', 'core', 'getOctokit'],
+      { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
+    );
+    await execute(fixture.github, fixture.context, { info: vi.fn() }, getOctokit);
+    expect(getOctokit).toHaveBeenCalledWith('user-token');
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
   });
 });
