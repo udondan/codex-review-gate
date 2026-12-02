@@ -15,9 +15,6 @@ permissions:
   issues: read
   pull-requests: read
   statuses: write
-concurrency:
-  group: codex-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
-  cancel-in-progress: true
 jobs:
   gate:
     name: Update Codex review status
@@ -26,6 +23,11 @@ jobs:
       (github.event.issue.pull_request && github.event.comment.user.id == 199175422)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # On the job, not the workflow: a skipped run (any comment not by Codex) must not
+    # cancel a running check, because GitHub shows a cancelled run as a failed check.
+    concurrency:
+      group: codex-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      cancel-in-progress: false
     steps:
       # No checkout: this privileged job must never run code from the PR.
       - uses: lakshyashastri/codex-review-gate@v0.2.0
