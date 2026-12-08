@@ -6,7 +6,7 @@ branding:
   color: green
 inputs:
   github-token:
-    description: Token with contents, issues and pull-requests read, and statuses write permissions.
+    description: Token with actions, contents, issues and pull-requests read, and statuses write permissions.
     default: ${{ github.token }}
   protected-branches:
     description: Literal target branch names, separated by commas or newlines. No wildcards.

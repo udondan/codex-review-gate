@@ -462,7 +462,8 @@ async function updateReviewStatus({
   // decision is compared on its own. `read` is a read of the statuses down to `since`
   // or older, which saves a request. A run of an earlier version counts, too, unless
   // `currentOnly`: it publishes without comparing, so a success waits until it did.
-  const otherStartedSince = async (since, read, currentOnly = false) => {
+  // Returns those start statuses, newest first.
+  const startsSince = async (since, read, currentOnly = false) => {
     const statuses = (read ?? (await contextStatuses(since))).filter(
       (status) => status.id > since && !isOwn(status),
     );
@@ -471,10 +472,31 @@ async function updateReviewStatus({
     const ends = (status) =>
       isDecision(status) || (currentOnly && status.description === RECHECKING);
     const decided = newest(statuses.filter(ends))?.id ?? since;
-    return statuses.some(
-      (status) =>
-        (currentOnly ? status.description === CHECKING : isStart(status)) && status.id > decided,
-    );
+    return statuses
+      .filter(
+        (status) =>
+          (currentOnly ? status.description === CHECKING : isStart(status)) && status.id > decided,
+      )
+      .sort((a, b) => b.id - a.id);
+  };
+  const otherStartedSince = async (since, read) => (await startsSince(since, read)).length > 0;
+  // Workflow runs that a start status links to and that have finished. A cancelled run
+  // leaves its start status behind without a decision.
+  const finishedRuns = new Set();
+  const runPrefix = `${context.serverUrl}/${owner}/${repo}/actions/runs/`;
+  const isInProgress = async (status) => {
+    const runId = status.target_url?.startsWith(runPrefix)
+      ? status.target_url.slice(runPrefix.length)
+      : '';
+    if (!/^[1-9][0-9]*$/.test(runId) || finishedRuns.has(runId)) return false;
+    try {
+      const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
+      if (data.status !== 'completed') return true;
+      finishedRuns.add(runId);
+    } catch (error) {
+      core.info(`Cannot read the state of workflow run ${runId}: ${error.message}`);
+    }
+    return false;
   };
   // The id of this run's start status. Runs hand off in the order of their starts.
   let ownStart;
@@ -483,11 +505,17 @@ async function updateReviewStatus({
   // the wait expires. Only a start after this run's own counts, so two runs never hand
   // off to each other. A run without a start status of its own keeps waiting. A run of
   // an earlier version does not wait for the review, so this run never hands off to it.
+  // Nor to a run that has finished, or whose state this run cannot read: a cancelled
+  // run would leave the check pending.
   const handOff = async (since, read) => {
-    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart), read, true)))
-      return false;
-    core.info('A newer run of the gate waits for the review.');
-    return true;
+    if (ownStart === undefined) return false;
+    for (const start of await startsSince(Math.max(since, ownStart), read, true)) {
+      if (await isInProgress(start)) {
+        core.info('A newer run of the gate waits for the review.');
+        return true;
+      }
+    }
+    return false;
   };
   // Decisions of other runs this run disagreed with. A failure of this run must not
   // leave such a success in place. They are kept by content: another run can publish
