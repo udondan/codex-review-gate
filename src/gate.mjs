@@ -211,9 +211,6 @@ const waitMarkerDescription = (number) => `Codex review wait started (PR #${numb
 // Timer markers of any PR: PRs with the same head commit and target share the context.
 const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
 const STATUS_PAGE = 100;
-// A scan that reads more pages than this does not reach the statuses it looks for:
-// statuses arrive faster than it reads them.
-const MAX_STATUS_PAGES = 100;
 // Skip successes depend on conditions that can change, such as a label.
 const SKIP_DESCRIPTION = /^Codex review (not required for|skipped by label) /;
 // How often a run evaluates again because another run published a different decision
@@ -406,14 +403,23 @@ async function updateReviewStatus({
       })
     ).data;
   const SHIFTING = 'The statuses of this commit keep changing while the gate reads them.';
+  // A full page that reaches no older status than the pages before it was pushed back
+  // by a page of new statuses. When that keeps happening, statuses arrive faster than
+  // the scan reads them and it would not end. A long but stable history is read whole.
   const scanStatuses = async (floor) => {
     const statuses = [];
+    let oldest = Infinity;
+    let stalled = 0;
     for (let page = 1; ; page++) {
       const data = await readStatusPage(page);
       statuses.push(...data);
       if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor))
         return { statuses, pages: page };
-      if (page >= MAX_STATUS_PAGES) throw new Error(SHIFTING);
+      const reached = Math.min(...data.map((status) => status.id));
+      if (reached < oldest) {
+        oldest = reached;
+        stalled = 0;
+      } else if (++stalled >= MAX_CONFLICT_ROUNDS) throw new Error(SHIFTING);
     }
   };
   const contextStatuses = async (floor) => {

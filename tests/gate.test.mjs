@@ -1294,12 +1294,12 @@ describe('overlapping runs', () => {
 
   it('fails instead of reading pages without end', async () => {
     const fixture = setup({ comments: [SUMMARY] });
-    // Every page is full of statuses newer than the one the scan looks for.
-    fixture.api.statuses.mockImplementation(async ({ page = 1, per_page = 30 }) => ({
-      data: Array.from({ length: per_page }, (_, i) =>
-        otherRun({ id: (per_page === 1 ? 10_000_000 : 1_000_000_000) - page * per_page - i }),
-      ),
-    }));
+    // A page of new statuses arrives before every read: each page shows only them.
+    let next = 1_000_000;
+    fixture.api.statuses.mockImplementation(async ({ per_page = 30 }) => {
+      next += per_page;
+      return { data: Array.from({ length: per_page }, (_, i) => otherRun({ id: next - i })) };
+    });
     await expect(fixture.run()).rejects.toThrow('keep changing');
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
@@ -2049,6 +2049,20 @@ describe('optional review timeout', () => {
       ...Array.from({ length: 150 }, (_, i) => ({
         ...otherSuccess,
         id: 600 + i,
+        context: 'ci/build',
+      })),
+    ];
+    const fixture = timeoutSetup({ statusHistory });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(420_000);
+  });
+
+  it('finds the timer below a long stable status history', async () => {
+    const statusHistory = [
+      marker({ id: 1, created_at: new Date(START - 300_000).toISOString() }),
+      ...Array.from({ length: 10_050 }, (_, i) => ({
+        ...otherSuccess,
+        id: 2 + i,
         context: 'ci/build',
       })),
     ];
