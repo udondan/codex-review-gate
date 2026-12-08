@@ -203,6 +203,8 @@ const waitMarkerDescription = (number) => `Codex review wait started (PR #${numb
 // Timer markers of any PR: PRs with the same head commit and target share the context.
 const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
 const STATUS_PAGE = 100;
+// Skip successes depend on conditions that can change, such as a label.
+const SKIP_DESCRIPTION = /^Codex review (not required for|skipped by label) /;
 // How often a run evaluates again because another run published a different decision
 // meanwhile. Runs that still disagree after that leave the check pending.
 const MAX_CONFLICT_ROUNDS = 5;
@@ -401,12 +403,28 @@ async function updateReviewStatus({
   // When this run cannot finish, a decision another run published since this run
   // started stays in place while it is the check's latest status: it is at least as
   // fresh as anything this run read. Otherwise `fallback` is published, fail-closed.
-  // With `keepSuccess` false, a success is not kept: this run disagrees with it.
+  // With `keepSuccess` false, a success is not kept: this run disagrees with it. A skip
+  // success is never kept: its label may be gone, and this run cannot check that now.
   const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
     const latest = await latestSinceBaseline();
-    if (latest && isOtherDecision(latest) && (keepSuccess || latest.state !== 'success'))
+    const success = latest?.state === 'success';
+    if (
+      latest &&
+      isOtherDecision(latest) &&
+      !(success && (!keepSuccess || SKIP_DESCRIPTION.test(latest.description ?? '')))
+    )
       return null;
     return publish(fallback);
+  };
+  // Whether a skip decision still holds: its conditions are unchanged and no other open
+  // PR shares the head commit. null when the PR itself changed.
+  const skipHolds = async (decision) => {
+    const fresh = await getPull();
+    if (!isCurrentPull(fresh)) return null;
+    return (
+      skipDecision(fresh)?.description === decision.description &&
+      !(await duplicateDecision({ github, owner, repo, number, headSha, protectedBranches }))
+    );
   };
   const evaluate = () =>
     reviewDecision({
@@ -518,10 +536,10 @@ async function updateReviewStatus({
         continue;
       }
       if (decision.skip) {
-        // The skip conditions, read again right before the skip success is published.
-        const fresh = await getPull();
-        if (!isCurrentPull(fresh)) return;
-        if (skipDecision(fresh)?.description !== decision.description) continue;
+        // Checked again right before the skip success is published.
+        const holds = await skipHolds(decision);
+        if (holds === null) return;
+        if (!holds) continue;
       }
       // Checked before and after publishing: the other run may publish in between.
       if (await otherDecisionSince(since, decision)) {
@@ -531,6 +549,16 @@ async function updateReviewStatus({
       }
       if (!(await publish(decision))) return;
       core.info(decision.description);
+      if (decision.skip) {
+        // And once more after: a label removed during the write must not leave it.
+        const holds = await skipHolds(decision);
+        if (holds === null) return;
+        if (!holds) {
+          checking = true;
+          if (!(await withdrawSuccess())) return;
+          continue;
+        }
+      }
       if (!(await otherDecisionSince(since, decision))) return;
       checking = true;
       if (!(await nextRound())) return;

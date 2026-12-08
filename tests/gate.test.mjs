@@ -561,6 +561,7 @@ describe('overlapping runs', () => {
   it('leaves the check pending when the runs keep disagreeing', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
+    // The other run keeps publishing a success, which every round withdraws.
     fixture.api.comments.mockImplementation(async () => {
       statusHistory.push(otherRun({ id: Math.max(...statusHistory.map((s) => s.id)) + 1 }));
       return [];
@@ -725,6 +726,52 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(fixture.api.comments).toHaveBeenCalledTimes(6);
     expect(states(fixture)).toEqual([['pending', CHECKING]]);
+  });
+
+  it('does not keep a skip success of another run when it fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun({ description: 'Codex review skipped by label skip-codex.' }));
+      throw new Error('API unavailable');
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
+  it('does not publish a skip success when a PR with the same head opens right before', async () => {
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ comments: [], skipLabels: ['skip-codex'], pull: labelled });
+    fixture.api.openPulls
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ number: 4, head: { sha: HEAD }, base: { ref: 'dev' } }]);
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', 'Another open PR uses this commit. Push a unique commit.'],
+    ]);
+  });
+
+  it('withdraws its skip success when the label is removed while it publishes', async () => {
+    const statusHistory = [];
+    const skipped = 'Codex review skipped by label skip-codex.';
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    fixture.api.pull.mockResolvedValue({ data: labelled });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.state === 'success') fixture.api.pull.mockResolvedValue({ data: PULL });
+      return publish(status);
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['success', skipped],
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
   });
 
   it('does not take the timer marker of another PR for a decision', async () => {
