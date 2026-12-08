@@ -1099,6 +1099,16 @@ describe('overlapping runs', () => {
       return [];
     });
     await fixture.run();
+    // The run read both decisions after its evaluation and compared with the newer one,
+    // which matches its own.
+    const evaluated = fixture.api.comments.mock.invocationCallOrder[0];
+    const { invocationCallOrder, results } = fixture.api.statuses.mock;
+    const read = (
+      await Promise.all(
+        results.filter((_, i) => invocationCallOrder[i] > evaluated).map((r) => r.value),
+      )
+    ).flatMap((r) => (Array.isArray(r) ? r : r.data).map((status) => status.id));
+    expect(read).toEqual(expect.arrayContaining([2000, 2001]));
     expect(fixture.api.comments).toHaveBeenCalledTimes(1);
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
@@ -1312,6 +1322,12 @@ describe('overlapping runs', () => {
     fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
     expect(states(fixture).filter(([, description]) => description === UNABLE)).toHaveLength(1);
+    // The retry read the statuses after the failed write and kept the newer decision.
+    const failedWrite = fixture.api.status.mock.invocationCallOrder.at(-1);
+    expect(Math.max(...fixture.api.statuses.mock.invocationCallOrder)).toBeGreaterThan(failedWrite);
+    expect(statusHistory.reduce((a, b) => (b.id > a.id ? b : a)).description).toBe(
+      'Codex review requested.',
+    );
   });
 
   it('publishes a decision its own start status hid again when it fails', async () => {
@@ -2030,6 +2046,8 @@ describe('optional review timeout', () => {
         id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1,
         state: 'pending',
         description: CHECKING_TEXT,
+        // A run in progress: only the exclusion under test stops the handoff.
+        target_url: OTHER_RUN_URL,
       });
       return publish(status);
     });
@@ -2054,6 +2072,8 @@ describe('optional review timeout', () => {
           id: Math.max(...statusHistory.map((s) => s.id)) + 1,
           state: 'pending',
           description,
+          // A run in progress: only the exclusion under test stops the handoff.
+          target_url: OTHER_RUN_URL,
         });
       return sleep(ms);
     });
@@ -2076,6 +2096,8 @@ describe('optional review timeout', () => {
         id: Math.max(...statusHistory.map((s) => s.id)) + 1,
         state: 'pending',
         description: 'Checking Codex review of this commit.',
+        // A run in progress: only the exclusion under test stops the handoff.
+        target_url: OTHER_RUN_URL,
       });
       return sleep(ms);
     });
