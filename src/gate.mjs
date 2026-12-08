@@ -274,7 +274,7 @@ async function updateReviewStatus({
   const sameRepo = pull.head.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
   const skipReason = skipAuthors.includes(author.toLowerCase())
     ? `PRs by ${author}`
-    : sameRepo && skipBranches.includes(headRef)
+    : sameRepo && skipBranches.some((pattern) => matchesBranch(pattern, headRef))
       ? `PRs from branch ${headRef}`
       : null;
   const skipLabel = (pull.labels ?? [])
@@ -496,11 +496,33 @@ export function parseSkipAuthors(value = '') {
   return authors;
 }
 
-// Exact head branch names of this repository, separated by commas or newlines, e.g. the
-// branch release-please opens its release PRs from. No wildcards. Empty skips no branch.
+// Head branch names of this repository, separated by commas or newlines, e.g. the branch
+// release-please opens its release PRs from. * matches any characters, as release-please
+// appends --components--<name> depending on its configuration. Empty skips no branch.
 export function parseSkipBranches(value = '') {
-  if (!value.trim()) return [];
-  return parseBranches(value);
+  const branches = [
+    ...new Set(
+      value
+        .split(/[\r\n,]+/)
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (branches.some((name) => /[\s?\[\]\\]/.test(name) || /^\*+$/.test(name)))
+    throw new Error(
+      'skip-branches must contain branch names with * as the only wildcard, separated by commas or newlines, and no pattern that matches every branch.',
+    );
+  return branches;
+}
+
+// Whether a head branch matches a skip-branches pattern: exact, or with * matching any characters.
+export function matchesBranch(pattern, ref) {
+  if (!pattern.includes('*')) return pattern === ref;
+  const source = pattern
+    .split('*')
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${source}$`).test(ref);
 }
 
 // Label names, one per line or separated by commas, matched case-insensitively like GitHub

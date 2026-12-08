@@ -34,7 +34,7 @@ For an immutable installation, replace the release tag with its full commit SHA 
 | `protected-branches`     | `main`                | Exact branch names, separated by commas or newlines. No wildcards.                                       |
 | `review-timeout-minutes` | `0` (strict)          | Optionally pass without a verified review after 1–60 minutes. Requires the default GitHub Actions token. |
 | `skip-authors`           | empty                 | GitHub logins whose PRs need no Codex review, e.g. `renovate[bot]`. See below.                           |
-| `skip-branches`          | empty                 | Head branches of this repository whose PRs need no Codex review. See below.                              |
+| `skip-branches`          | empty                 | Head branches of this repository whose PRs need no Codex review. `*` matches any characters. See below.  |
 | `skip-labels`            | empty                 | Labels that let a single PR pass without a Codex review. See below.                                      |
 | `accept-rebased-reviews` | `false`               | Accept a review of an earlier commit when the PR's changes are unchanged. See below.                     |
 | `review-request-token`   | empty                 | User token that requests a new review when the changes differ. See below.                                |
@@ -73,10 +73,12 @@ The status succeeds with “Codex review not required for PRs by renovate[bot].�
 Release PRs are often opened with a personal token, so their author is a maintainer and cannot be skipped by login. List their head branches instead:
 
 ```yaml
-skip-branches: release-please--branches--main
+skip-branches: release-please--branches--main*
 ```
 
-Only branches of the repository itself match, exact and without wildcards. A PR from a fork never matches, even with the same branch name. The same bypass warning applies: anyone who can push to that branch can merge without a Codex review.
+Depending on its configuration, release-please appends `--components--<name>` to the branch name, e.g. `release-please--branches--main--components--my-package`. `*` matches any characters, including `/`; it is the only wildcard, and a pattern of only `*` is rejected. Names without `*` match exactly.
+
+Only branches of the repository itself match. A PR from a fork never matches, even with the same branch name. The same bypass warning applies: anyone who can push a matching branch can merge without a Codex review, so keep patterns narrow.
 
 ### Skipping by label
 

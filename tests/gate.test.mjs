@@ -12,6 +12,7 @@ import runGate, {
   parseReviewTimeoutMinutes,
   parseSkipAuthors,
   parseSkipBranches,
+  matchesBranch,
   parseSkipLabels,
   parseBoolean,
   requestMarker,
@@ -952,10 +953,50 @@ describe('skipped branches', () => {
     head: { sha: HEAD, ref: RELEASE, repo: { full_name: 'example/game' } },
   };
 
-  it('accepts literal branch names and defaults to none', () => {
+  it('accepts branch names with * wildcards and defaults to none', () => {
     expect(parseSkipBranches('')).toEqual([]);
-    expect(parseSkipBranches(`${RELEASE}, other`)).toEqual([RELEASE, 'other']);
-    expect(() => parseSkipBranches('release-*')).toThrow('literal branch names');
+    expect(parseSkipBranches(`${RELEASE}, other\n${RELEASE}`)).toEqual([RELEASE, 'other']);
+    expect(parseSkipBranches(`${RELEASE}*`)).toEqual([`${RELEASE}*`]);
+    for (const value of ['*', '**', 'release-?', 'release-[ab]', 'release\\x', 'release please'])
+      expect(() => parseSkipBranches(value)).toThrow('* as the only wildcard');
+  });
+
+  it('matches * against any characters and everything else literally', () => {
+    expect(matchesBranch(RELEASE, RELEASE)).toBe(true);
+    expect(matchesBranch(RELEASE, `${RELEASE}--components--game`)).toBe(false);
+    expect(matchesBranch(`${RELEASE}*`, RELEASE)).toBe(true);
+    expect(matchesBranch(`${RELEASE}*`, `${RELEASE}--components--game`)).toBe(true);
+    expect(matchesBranch(`${RELEASE}*`, `x${RELEASE}`)).toBe(false);
+    expect(matchesBranch('release/*.x', 'release/1.x')).toBe(true);
+    expect(matchesBranch('release/*.x', 'release/1-x')).toBe(false);
+    expect(matchesBranch('*-release', 'feature/a-release')).toBe(true);
+  });
+
+  it('skips a head branch that matches a wildcard pattern', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [`${RELEASE}*`],
+      pull: { ...releasePull, head: { ...releasePull.head, ref: `${RELEASE}--components--game` } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: `Codex review not required for PRs from branch ${RELEASE}--components--game.`,
+      }),
+    );
+  });
+
+  it('never skips a fork branch that matches a wildcard pattern', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [`${RELEASE}*`],
+      pull: { ...releasePull, head: { ...releasePull.head, repo: { full_name: 'someone/game' } } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
   });
 
   it('publishes success without review evidence for a configured head branch', async () => {
@@ -982,7 +1023,7 @@ describe('skipped branches', () => {
     );
   });
 
-  it('matches branch names exactly', async () => {
+  it('matches branch names without * exactly', async () => {
     const fixture = setup({
       comments: [],
       skipBranches: [RELEASE],
