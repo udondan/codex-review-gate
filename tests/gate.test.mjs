@@ -1217,6 +1217,35 @@ describe('overlapping runs', () => {
     expect(states(fixture).at(-1)).toEqual(['success', REVIEWED]);
   });
 
+  it('publishes its success after a run of an earlier version that started since', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [SUMMARY] });
+    const nextId = () => Math.max(999, ...statusHistory.map((s) => s.id)) + 1;
+    const legacy = { target_url: 'https://github.com/example/game/actions/runs/7' };
+    let evaluations = 0;
+    fixture.api.comments.mockImplementation(async () => {
+      evaluations++;
+      // Earlier versions publish this start status and do not compare their decision.
+      if (evaluations === 1)
+        statusHistory.push(
+          otherRun({
+            id: nextId(),
+            state: 'pending',
+            description: 'Checking Codex review of this commit.',
+            ...legacy,
+          }),
+        );
+      if (evaluations === 2) statusHistory.push(otherRun({ id: nextId(), ...legacy }));
+      return [SUMMARY];
+    });
+    await fixture.run();
+    expect(evaluations).toBe(2);
+    // Its own success is the newest status, not the decision of the earlier version.
+    const latest = statusHistory.reduce((a, b) => (b.id > a.id ? b : a));
+    expect(latest.target_url).not.toBe(legacy.target_url);
+    expect(latest.state).toBe('success');
+  });
+
   it('evaluates again when a run starts while it reads the PR', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [SUMMARY] });

@@ -460,22 +460,31 @@ async function updateReviewStatus({
   // Another run started since `since`: it evaluates newer data than this round.
   // A start status followed by a decision of another run counts as finished; that
   // decision is compared on its own. `read` is a read of the statuses down to `since`
-  // or older, which saves a request.
-  const otherStartedSince = async (since, read) => {
+  // or older, which saves a request. A run of an earlier version counts, too, unless
+  // `currentOnly`: it publishes without comparing, so a success waits until it did.
+  const otherStartedSince = async (since, read, currentOnly = false) => {
     const statuses = (read ?? (await contextStatuses(since))).filter(
       (status) => status.id > since && !isOwn(status),
     );
     const decided = newest(statuses.filter(isDecision))?.id ?? since;
-    return statuses.some((status) => status.description === CHECKING && status.id > decided);
+    return statuses.some(
+      (status) =>
+        (currentOnly ? status.description === CHECKING : isStart(status)) &&
+        status.id > decided,
+    );
   };
   // The id of this run's start status. Runs hand off in the order of their starts.
   let ownStart;
   // A newer run evaluates with fresher data and waits with the same timer, so a waiting
   // run stops when one started since `since`: overlapping runs do not all poll until
   // the wait expires. Only a start after this run's own counts, so two runs never hand
-  // off to each other. A run without a start status of its own keeps waiting.
+  // off to each other. A run without a start status of its own keeps waiting. A run of
+  // an earlier version does not wait for the review, so this run never hands off to it.
   const handOff = async (since, read) => {
-    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart), read)))
+    if (
+      ownStart === undefined ||
+      !(await otherStartedSince(Math.max(since, ownStart), read, true))
+    )
       return false;
     core.info('A newer run of the gate waits for the review.');
     return true;
