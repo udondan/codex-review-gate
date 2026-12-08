@@ -391,15 +391,19 @@ async function updateReviewStatus({
     (await contextStatuses(since)).some(
       (status) => !ownStatuses.has(status.id) && status.description === CHECKING,
     );
-  // The newest decision of another run published after `since`, if it differs from
-  // `decision`. Older decisions of that interval are superseded by it.
   // Decisions of other runs this run disagreed with. A failure of this run must not
-  // leave such a success in place.
-  // They are kept by content: another run can publish the same decision again.
+  // leave such a success in place. They are kept by content: another run can publish
+  // the same decision again.
   const disputed = new Set();
   const decisionKey = (status) => `${status.state}\n${status.description}`;
+  // The newest status the last comparison read.
+  let comparedUpTo = 0;
+  // The newest decision of another run published after `since`, if it differs from
+  // `decision`. Older decisions of that interval are superseded by it.
   const otherDecisionSince = async (since, decision) => {
-    const other = newest((await contextStatuses(since)).filter(isOtherDecision));
+    const statuses = await contextStatuses(since);
+    comparedUpTo = newest(statuses)?.id ?? since;
+    const other = newest(statuses.filter(isOtherDecision));
     if (!other || (other.state === decision?.state && other.description === decision?.description))
       return null;
     if (decision) disputed.add(decisionKey(other));
@@ -473,6 +477,9 @@ async function updateReviewStatus({
     let deliveryRetries = 0;
     let conflictRounds = 0;
     let snapshotRounds = 0;
+    // While waiting for a review, the newest status already compared: the next wait
+    // round compares everything after it, including what was published during a sleep.
+    let waitFloor;
     // A conflict means the runs disagree. Evaluate again, or give up fail-closed.
     const nextRound = async () => {
       if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return withdrawSuccess();
@@ -558,6 +565,17 @@ async function updateReviewStatus({
           });
           if (startedAt === null) return;
           if (await otherDecisionSince(since, decision)) {
+            checking = true;
+            if (await nextRound()) continue;
+            return;
+          }
+          waitFloor = comparedUpTo;
+        } else {
+          // Every later wait round, too: a success another run published meanwhile must
+          // not stay in place until the wait expires.
+          const other = await otherDecisionSince(waitFloor, decision);
+          waitFloor = comparedUpTo;
+          if (other) {
             checking = true;
             if (await nextRound()) continue;
             return;

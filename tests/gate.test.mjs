@@ -1284,6 +1284,26 @@ describe('optional review timeout', () => {
     expect(fixture.sleep).not.toHaveBeenCalled();
   });
 
+  it('withdraws a success another run publishes while it waits', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      statusHistory.push({ ...otherSuccess, id: Math.max(...statusHistory.map((s) => s.id)) + 1 });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['pending', CHECKING_TEXT],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
+    ]);
+    // Withdrawn right after the sleep it was published in, not when the wait expired.
+    const withdrawn = fixture.api.status.mock.invocationCallOrder[2];
+    expect(withdrawn).toBeLessThan(fixture.sleep.mock.invocationCallOrder[1]);
+  });
+
   it.each([719_000, 720_000])(
     'does not pass before the persisted twelve-minute boundary (%i ms)',
     async (elapsed) => {
