@@ -390,18 +390,27 @@ async function updateReviewStatus({
   // `decision`. Older decisions of that interval are superseded by it.
   // Decisions of other runs this run disagreed with. A failure of this run must not
   // leave such a success in place.
+  // They are kept by content: another run can publish the same decision again.
   const disputed = new Set();
+  const decisionKey = (status) => `${status.state}\n${status.description}`;
   const otherDecisionSince = async (since, decision) => {
     const other = newest((await contextStatuses(since)).filter(isOtherDecision));
     if (!other || (other.state === decision?.state && other.description === decision?.description))
       return null;
-    if (decision) disputed.add(other.id);
+    if (decision) disputed.add(decisionKey(other));
     return other;
   };
   // A success this run disagrees with must not stay in place while it evaluates again,
   // which can wait for a review.
+  // Only its own success or one it disputed: a newer success of another run that this
+  // run has not compared yet stays, and the next round compares it.
   const withdrawSuccess = async () => {
-    if ((await latestSinceBaseline())?.state !== 'success') return true;
+    const latest = await latestSinceBaseline();
+    if (
+      latest?.state !== 'success' ||
+      !(ownStatuses.has(latest.id) || disputed.has(decisionKey(latest)))
+    )
+      return true;
     return Boolean(await publish({ state: 'pending', description: CHECKING }));
   };
   // When this run cannot finish, a decision another run published since this run
@@ -418,7 +427,9 @@ async function updateReviewStatus({
       isOtherDecision(latest) &&
       !(
         success &&
-        (!keepSuccess || disputed.has(latest.id) || SKIP_DESCRIPTION.test(latest.description ?? ''))
+        (!keepSuccess ||
+          disputed.has(decisionKey(latest)) ||
+          SKIP_DESCRIPTION.test(latest.description ?? ''))
       )
     )
       return null;
@@ -456,6 +467,7 @@ async function updateReviewStatus({
     let startedAt;
     let deliveryRetries = 0;
     let conflictRounds = 0;
+    let snapshotRounds = 0;
     // A conflict means the runs disagree. Evaluate again, or give up fail-closed.
     const nextRound = async () => {
       if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return withdrawSuccess();
@@ -488,7 +500,8 @@ async function updateReviewStatus({
           // start status would hide it, and a failure of this run then replaces it. One
           // newer than this round's PR snapshot needs a new snapshot first.
           const other = await otherDecisionSince(baseline);
-          if (other && other.id > since) continue;
+          // Bounded: runs that keep publishing must not keep this one from finishing.
+          if (other && other.id > since && ++snapshotRounds <= MAX_CONFLICT_ROUNDS) continue;
           if (!other && !(await publish({ state: 'pending', description: CHECKING }))) return;
           checking = true;
         }

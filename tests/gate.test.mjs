@@ -475,6 +475,15 @@ describe('overlapping runs', () => {
     fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
   const WAITING = 'Waiting for Codex to review this commit.';
   const CHECKING = 'Checking Codex review of this commit.';
+  // The run read the statuses again after publishing this decision, to compare it with
+  // the decisions of other runs. A run that does not compare never does.
+  const comparedAfter = (fixture, description) => {
+    const index = fixture.api.status.mock.calls.findIndex(
+      ([status]) => status.description === description,
+    );
+    const published = fixture.api.status.mock.invocationCallOrder[index];
+    return Math.max(...fixture.api.statuses.mock.invocationCallOrder) > published;
+  };
   const REVIEWED = 'Codex reviewed this commit. All review threads must also be resolved.';
 
   it('evaluates again instead of overwriting a decision published during its evaluation', async () => {
@@ -527,6 +536,7 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['success', REVIEWED],
     ]);
+    expect(comparedAfter(fixture, REVIEWED)).toBe(true);
   });
 
   it.each([
@@ -556,6 +566,7 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['pending', WAITING],
     ]);
+    expect(comparedAfter(fixture, WAITING)).toBe(true);
   });
 
   it('leaves the check pending when the runs keep disagreeing', async () => {
@@ -761,6 +772,59 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['error', 'Unable to verify Codex review. Re-run this workflow.'],
     ]);
+  });
+
+  it('withdraws a success it disputed when another run publishes it again', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const read = fixture.api.statuses.getMockImplementation();
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun());
+      fixture.api.statuses.mockImplementationOnce(read).mockImplementationOnce(async (options) => {
+        statusHistory.push(otherRun({ id: 6000 }));
+        return read(options);
+      });
+      return [];
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('keeps a newer success of another run it has not compared yet', async () => {
+    const statusHistory = [];
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, skipLabels: ['skip-codex'], pull: labelled });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.description === 'Codex review skipped by label skip-codex.') {
+        // The label is removed and another run publishes its review success.
+        fixture.api.pull.mockResolvedValue({ data: PULL });
+        statusHistory.push(otherRun({ id: 6000 }));
+      }
+      return response;
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['success', 'Codex review skipped by label skip-codex.'],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('finishes when other runs keep publishing before each of its snapshots', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.pull.mockImplementation(async () => {
+      statusHistory.push(otherRun({ id: Math.max(0, ...statusHistory.map((s) => s.id)) + 1 }));
+      return { data: PULL };
+    });
+    await fixture.run();
+    expect(fixture.api.pull.mock.calls.length).toBeLessThan(20);
+    expect(states(fixture)).toEqual([['success', REVIEWED]]);
   });
 
   it('does not keep a skip success of another run when it fails', async () => {
