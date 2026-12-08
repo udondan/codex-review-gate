@@ -211,6 +211,9 @@ const waitMarkerDescription = (number) => `Codex review wait started (PR #${numb
 // Timer markers of any PR: PRs with the same head commit and target share the context.
 const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
 const STATUS_PAGE = 100;
+// A scan that reads more pages than this does not reach the statuses it looks for:
+// statuses arrive faster than it reads them.
+const MAX_STATUS_PAGES = 100;
 // Skip successes depend on conditions that can change, such as a label.
 const SKIP_DESCRIPTION = /^Codex review (not required for|skipped by label) /;
 // How often a run evaluates again because another run published a different decision
@@ -402,6 +405,7 @@ async function updateReviewStatus({
         page,
       })
     ).data;
+  const SHIFTING = 'The statuses of this commit keep changing while the gate reads them.';
   const scanStatuses = async (floor) => {
     const statuses = [];
     for (let page = 1; ; page++) {
@@ -409,6 +413,7 @@ async function updateReviewStatus({
       statuses.push(...data);
       if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor))
         return { statuses, pages: page };
+      if (page >= MAX_STATUS_PAGES) throw new Error(SHIFTING);
     }
   };
   const contextStatuses = async (floor) => {
@@ -423,8 +428,7 @@ async function updateReviewStatus({
       all.push(...scan.statuses);
     }
     // Still shifting: what this run read may be incomplete, so it decides nothing on it.
-    if (scan.pages > 1)
-      throw new Error('The statuses of this commit keep changing while the gate reads them.');
+    if (scan.pages > 1) throw new Error(SHIFTING);
     const seen = new Set();
     return all.filter(
       (status) =>
@@ -508,23 +512,33 @@ async function updateReviewStatus({
   // A success this run disputed is never kept. With `keepSuccess` false, no success is
   // kept: this run disagrees with it. A skip
   // success is never kept: its label may be gone, and this run cannot check that now.
+  // A decision of another run that this run's own start, withdrawal or timer status
+  // hides is published again, under the same terms.
   const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
-    const latest = await latestSinceBaseline();
+    const statuses = await contextStatuses(baseline);
+    const latest = newest(statuses);
     // Only a start status: a run that published RECHECKING may have been cancelled
     // before deciding, and nothing would replace it then.
     if (latest && !isOwn(latest) && isStart(latest)) return null;
-    const success = latest?.state === 'success';
-    if (
-      latest &&
-      isOtherDecision(latest) &&
+    const keepable = (status) =>
+      isOtherDecision(status) &&
       !(
-        success &&
+        status.state === 'success' &&
         (!keepSuccess ||
-          disputed.has(decisionKey(latest)) ||
-          SKIP_DESCRIPTION.test(latest.description ?? ''))
-      )
-    )
-      return null;
+          disputed.has(decisionKey(status)) ||
+          SKIP_DESCRIPTION.test(status.description ?? ''))
+      );
+    if (latest && keepable(latest)) return null;
+    if (latest && isOwn(latest) && !isDecision(latest)) {
+      const hidden = newest(statuses.filter(isOtherDecision));
+      const ownDecision = newest(statuses.filter((status) => isOwn(status) && isDecision(status)));
+      if (hidden && keepable(hidden) && hidden.id > (ownDecision?.id ?? 0))
+        return publish({
+          state: hidden.state,
+          description: hidden.description,
+          target_url: hidden.target_url,
+        });
+    }
     return publish(fallback);
   };
   // Another open PR with the same head commit and target branch shares this check's
@@ -569,7 +583,7 @@ async function updateReviewStatus({
     // Skip conditions that changed while this run checked them. When they keep changing,
     // the run stops skipping and evaluates the review instead.
     let skipChanges = 0;
-    const skipping = () => skipChanges <= MAX_CONFLICT_ROUNDS;
+    const skipping = () => skipChanges < MAX_CONFLICT_ROUNDS;
     // While waiting for a review or its delivery, the newest status already compared:
     // the next round compares everything after it, including what was published during
     // a sleep.
@@ -591,8 +605,14 @@ async function updateReviewStatus({
       // below must count as newer than this round.
       const since = await newestStatusId();
       baseline ??= since;
+      // Decisions published after the last comparison of the previous round, while the
+      // run withdrew a success or started this round, are compared in this one, too.
+      const compareFrom = checking ? Math.min(since, comparedUpTo || since) : since;
       const latest = await getPull();
       if (!isCurrentPull(latest)) return;
+      // A run whose start status is older than this point took its PR snapshot before
+      // this round did: only later starts can have newer data.
+      const snapshot = await newestStatusId();
       let decision = skipping() ? skipDecision(latest) : null;
       // PRs that share the status must not pass by the skip of one of them. The
       // evaluation then reports the duplicate.
@@ -612,7 +632,7 @@ async function updateReviewStatus({
           }
           // A run that kept another decision in place has no start status. Other runs
           // never hand off to it, so it hands off to any run that starts after this round.
-          ownStart ??= since;
+          ownStart ??= snapshot;
           preserved = other;
           checking = true;
         }
@@ -663,7 +683,7 @@ async function updateReviewStatus({
         if (startedAt === undefined) {
           // The timer marker can become the latest status, so it must not hide a
           // different decision of another run: checked before and after it, too.
-          if (await otherDecisionSince(since, decision)) {
+          if (await otherDecisionSince(compareFrom, decision)) {
             checking = true;
             if (await nextRound()) continue;
             return;
@@ -677,7 +697,7 @@ async function updateReviewStatus({
             now,
           });
           if (startedAt === null) return;
-          const other = await otherDecisionSince(since, decision);
+          const other = await otherDecisionSince(compareFrom, decision);
           // Set before a retry, too: the later wait rounds compare from it.
           waitFloor = comparedUpTo;
           if (other) {
@@ -686,11 +706,11 @@ async function updateReviewStatus({
             return;
           }
           // A run that started up to here is older than the floor of the later rounds.
-          if (await handOff(since)) return;
+          if (await handOff(snapshot)) return;
         } else {
           // Every later wait round, too: a success another run published meanwhile must
           // not stay in place until the wait expires.
-          const floor = waitFloor ?? since;
+          const floor = waitFloor ?? compareFrom;
           const other = await otherDecisionSince(floor, decision);
           waitFloor = comparedUpTo;
           if (other) {
@@ -705,7 +725,8 @@ async function updateReviewStatus({
           await sleep(Math.min(30_000, remaining));
           continue;
         }
-        decision = {
+        // This run's decision now: a failure after it keeps a success of another run.
+        evaluated = decision = {
           state: 'success',
           description: `Review wait expired after ${reviewTimeoutMinutes} min; no verified Codex review.`,
         };
@@ -713,7 +734,7 @@ async function updateReviewStatus({
         // Preserve strict mode's short delivery grace period. Reactions have no
         // webhook and can arrive just after the completed-summary comment. Like a wait
         // round, every retry compares the decisions of other runs first.
-        const other = await otherDecisionSince(waitFloor ?? since, decision);
+        const other = await otherDecisionSince(waitFloor ?? compareFrom, decision);
         waitFloor = comparedUpTo;
         if (other) {
           checking = true;
@@ -735,8 +756,8 @@ async function updateReviewStatus({
       // Checked before and after publishing: the other run may publish in between. A
       // success also waits for a run that started since this round: its data is newer,
       // and until it decides, its start status must not be replaced by a stale success.
-      const before = await otherDecisionSince(since, decision);
-      if (before || (decision.state === 'success' && (await otherStartedSince(since)))) {
+      const before = await otherDecisionSince(compareFrom, decision);
+      if (before || (decision.state === 'success' && (await otherStartedSince(snapshot)))) {
         checking = true;
         if (await nextRound(!before)) continue;
         return;
@@ -759,8 +780,8 @@ async function updateReviewStatus({
       }
       // A run that started during the write may stop before it decides, so a success
       // must not hide its start status either.
-      const after = await otherDecisionSince(since, decision);
-      if (!after && !(decision.state === 'success' && (await otherStartedSince(since)))) return;
+      const after = await otherDecisionSince(compareFrom, decision);
+      if (!after && !(decision.state === 'success' && (await otherStartedSince(snapshot)))) return;
       checking = true;
       if (!(await nextRound(!after))) return;
     }
@@ -769,15 +790,17 @@ async function updateReviewStatus({
       state: 'error',
       description: 'Unable to verify Codex review. Re-run this workflow.',
     };
-    // If the statuses cannot be read, the error is published.
-    const yielded =
-      baseline !== undefined &&
-      (await yieldOrPublish(unable, {
+    const attempt = () =>
+      yieldOrPublish(unable, {
         keepSuccess: !evaluated || evaluated.state === 'success',
       }).then(
         () => true,
         () => false,
-      ));
+      );
+    // A failed write may still have been stored, and another run may decide before the
+    // retry: the retry reads the statuses again, too. If they cannot be read, the error
+    // is published.
+    const yielded = baseline !== undefined && ((await attempt()) || (await attempt()));
     if (!yielded) await publish(unable);
     throw error;
   }

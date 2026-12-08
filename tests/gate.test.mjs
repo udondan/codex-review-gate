@@ -687,12 +687,13 @@ describe('overlapping runs', () => {
     fixture.api.statuses
       .mockResolvedValueOnce({ data: [] })
       .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [] })
       .mockRejectedValue(new Error('down'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
-    // The evaluation failed, and the third status read, the one of the failure path,
+    // The evaluation failed, and the status reads of the failure path and of its retry
     // could not check for a newer decision.
     expect(fixture.api.comments).toHaveBeenCalled();
-    expect(fixture.api.statuses).toHaveBeenCalledTimes(3);
+    expect(fixture.api.statuses).toHaveBeenCalledTimes(5);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
     );
@@ -1186,6 +1187,125 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('compares a decision published while it withdraws in the next round', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const nextId = () => Math.max(...statusHistory.map((s) => s.id)) + 1;
+    let firstId;
+    fixture.api.comments.mockImplementationOnce(async () => {
+      // Another run decides differently while this one evaluates: a conflict.
+      firstId = nextId();
+      statusHistory.push(otherRun({ id: firstId, state: 'pending', description: WAITING }));
+      return [SUMMARY];
+    });
+    fixture.api.comments.mockResolvedValue([SUMMARY]);
+    const statuses = fixture.api.statuses.getMockImplementation();
+    let published = false;
+    fixture.api.statuses.mockImplementation(async (options) => {
+      const result = await statuses(options);
+      // Right after the conflict check read it, yet another run decides differently.
+      if (!published && result.data.some((status) => status.id === firstId)) {
+        published = true;
+        statusHistory.push(
+          otherRun({ id: nextId(), state: 'pending', description: 'Codex review requested.' }),
+        );
+      }
+      return result;
+    });
+    await fixture.run();
+    // One evaluation per decision of the other runs, and a last one that agrees.
+    expect(fixture.api.comments).toHaveBeenCalledTimes(3);
+    expect(states(fixture).at(-1)).toEqual(['success', REVIEWED]);
+  });
+
+  it('does not wait for runs that started before its PR snapshot', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [SUMMARY] });
+    const pull = fixture.api.pull.getMockImplementation();
+    let reads = 0;
+    fixture.api.pull.mockImplementation(async (...args) => {
+      // A run starts after this run's baseline, before its PR snapshot.
+      if (++reads === 2)
+        statusHistory.push(
+          otherRun({
+            id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1,
+            state: 'pending',
+            description: CHECKING,
+          }),
+        );
+      return pull(...args);
+    });
+    await fixture.run();
+    // Its snapshot is newer than that start, so it evaluates once and decides.
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('reads the statuses again before it retries a failed error write', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const UNABLE = 'Unable to verify Codex review. Re-run this workflow.';
+    const publish = fixture.api.status.getMockImplementation();
+    let lost = false;
+    fixture.api.status.mockImplementation(async (status) => {
+      const result = await publish(status);
+      if (status.description === UNABLE && !lost) {
+        lost = true;
+        // The write is stored, its response is lost, and another run decides.
+        statusHistory.push(
+          otherRun({
+            id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1,
+            state: 'pending',
+            description: 'Codex review requested.',
+          }),
+        );
+        throw new Error('connection reset');
+      }
+      return result;
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture).filter(([, description]) => description === UNABLE)).toHaveLength(1);
+  });
+
+  it('publishes a decision its own start status hid again when it fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const hidden = { target_url: 'https://github.com/example/game/actions/runs/7' };
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementationOnce(async (status) => {
+      // Another run decides after this run checked for decisions, before its start.
+      statusHistory.push(
+        otherRun({ id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1, ...hidden }),
+      );
+      return publish(status);
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(expect.objectContaining(hidden));
+  });
+
+  it('fails instead of reading pages without end', async () => {
+    const fixture = setup({ comments: [SUMMARY] });
+    // Every page is full of statuses newer than the one the scan looks for.
+    fixture.api.statuses.mockImplementation(async ({ page = 1, per_page = 30 }) => ({
+      data: Array.from({ length: per_page }, (_, i) =>
+        otherRun({ id: (per_page === 1 ? 10_000_000 : 1_000_000_000) - page * per_page - i }),
+      ),
+    }));
+    await expect(fixture.run()).rejects.toThrow('keep changing');
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'error' }),
+    );
+  });
+
   it('keeps the start status of another run when it fails', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });
@@ -1234,6 +1354,23 @@ describe('overlapping runs', () => {
     // the run's own, before its loop: each snapshot then sees the label and each check
     // right before publishing does not.
     fixture.api.pull.mockImplementation(async () => ({ data: reads++ % 2 ? labelled : PULL }));
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('stops skipping after five changes of the skip conditions', async () => {
+    const statusHistory = [];
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    let reads = 0;
+    // The label changes five times, as above, and then stays.
+    fixture.api.pull.mockImplementation(async () => {
+      const read = reads++;
+      return { data: read > 10 || read % 2 ? labelled : PULL };
+    });
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
@@ -1831,6 +1968,49 @@ describe('optional review timeout', () => {
     ]);
   });
 
+  it('compares a success published after its withdrawal before the timer is read', async () => {
+    const statusHistory = [marker({ id: 900 })];
+    const fixture = timeoutSetup({ statusHistory });
+    const nextId = () => Math.max(...statusHistory.map((s) => s.id)) + 1;
+    let pendingId;
+    fixture.api.comments.mockImplementationOnce(async () => {
+      // Another run decides differently while this one evaluates.
+      pendingId = nextId();
+      statusHistory.push({
+        ...otherSuccess,
+        id: pendingId,
+        state: 'pending',
+        description: 'Codex review requested by another run.',
+      });
+      return [];
+    });
+    const statuses = fixture.api.statuses.getMockImplementation();
+    let published = false;
+    fixture.api.statuses.mockImplementation(async (options) => {
+      // After the withdrawal, right before the next round reads the newest status id,
+      // yet another run succeeds.
+      if (!published && pendingId && options.per_page === 1) {
+        published = true;
+        statusHistory.push({ ...otherSuccess, id: nextId() });
+      }
+      return statuses(options);
+    });
+    await fixture.run();
+    expect(published).toBe(true);
+    // Withdrawn before the run first sleeps, not when the wait expires.
+    const withdrawn = fixture.api.status.mock.calls.findIndex(
+      ([status]) => status.description === RECHECKING_TEXT,
+    );
+    expect(withdrawn).toBeGreaterThanOrEqual(0);
+    expect(fixture.api.status.mock.invocationCallOrder[withdrawn]).toBeLessThan(
+      fixture.sleep.mock.invocationCallOrder[0],
+    );
+    expect(gateStates(fixture).at(-1)).toEqual([
+      'success',
+      'Review wait expired after 12 min; no verified Codex review.',
+    ]);
+  });
+
   it('hands off to a newer run when it kept another decision in place of its start', async () => {
     const statusHistory = [];
     const fixture = timeoutSetup({ statusHistory });
@@ -1875,6 +2055,36 @@ describe('optional review timeout', () => {
     const fixture = timeoutSetup({ statusHistory });
     await fixture.run();
     expect(fixture.elapsed()).toBe(420_000);
+  });
+
+  it('keeps a success another run publishes after its wait expired when it then fails', async () => {
+    const statusHistory = [marker()];
+    const fixture = timeoutSetup({ elapsed: 720_000, statusHistory });
+    const expired = 'Review wait expired after 12 min; no verified Codex review.';
+    const publish = fixture.api.status.getMockImplementation();
+    let failNext = false;
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.description === expired) {
+        statusHistory.push({
+          ...otherSuccess,
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        });
+        failNext = true;
+      }
+      return response;
+    });
+    const statuses = fixture.api.statuses.getMockImplementation();
+    fixture.api.statuses.mockImplementation(async (options) => {
+      // The comparison after its own success fails once.
+      if (failNext) {
+        failNext = false;
+        throw new Error('down');
+      }
+      return statuses(options);
+    });
+    await expect(fixture.run()).rejects.toThrow('down');
+    expect(gateStates(fixture).at(-1)).toEqual(['success', expired]);
   });
 
   it('keeps waiting when another run withdraws a success', async () => {
