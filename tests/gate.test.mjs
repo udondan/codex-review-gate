@@ -643,6 +643,12 @@ describe('overlapping runs', () => {
     });
     await fixture.run();
     expect(states(fixture)).not.toContainEqual(['success', skipped]);
+    // The first round chose the skip and checked the label right before publishing it:
+    // the review is evaluated only after that third read of the PR.
+    expect(fixture.api.pull).toHaveBeenCalledTimes(5);
+    expect(fixture.api.comments.mock.invocationCallOrder[0]).toBeGreaterThan(
+      fixture.api.pull.mock.invocationCallOrder[2],
+    );
     // The next round evaluates the review.
     expect(fixture.api.comments).toHaveBeenCalledTimes(1);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
@@ -1146,6 +1152,14 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['pending', WAITING],
     ]);
+    // The first round chose the skip: its duplicate check, which stopped the skip, ran
+    // before any status was written. The next round evaluates the review, with a
+    // duplicate check of its own.
+    expect(fixture.api.openPulls).toHaveBeenCalledTimes(2);
+    expect(fixture.api.openPulls.mock.invocationCallOrder[0]).toBeLessThan(
+      fixture.api.status.mock.invocationCallOrder[0],
+    );
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
   });
 
   it('does not keep its own success when the response to its write is lost', async () => {
@@ -2051,6 +2065,40 @@ describe('optional review timeout', () => {
     await fixture.run();
     expect(fixture.sleep.mock.calls.length).toBeGreaterThan(2);
     expect(fixture.api.workflowRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands off to a rerun of a newer run that had finished', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    fixture.api.workflowRun
+      .mockResolvedValueOnce({ data: { status: 'completed' } })
+      .mockResolvedValue({ data: { status: 'in_progress' } });
+    const sleep = fixture.sleep.getMockImplementation();
+    const start = () =>
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: CHECKING_TEXT,
+        target_url: OTHER_RUN_URL,
+      });
+    // The newer run is cancelled, then rerun: same run id, a new start status.
+    fixture.sleep
+      .mockImplementationOnce(async (ms) => {
+        start();
+        return sleep(ms);
+      })
+      .mockImplementationOnce(async (ms) => {
+        start();
+        return sleep(ms);
+      });
+    await fixture.run();
+    expect(fixture.sleep).toHaveBeenCalledTimes(2);
+    expect(fixture.api.workflowRun).toHaveBeenCalledTimes(2);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+    ]);
   });
 
   it('does not hand off to a start status that links to no run of this repository', async () => {

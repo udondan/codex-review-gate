@@ -488,20 +488,21 @@ async function updateReviewStatus({
       .sort((a, b) => b.id - a.id);
   };
   const otherStartedSince = async (since, read) => (await startsSince(since, read)).length > 0;
-  // Workflow runs that a start status links to and that have finished. A cancelled run
-  // leaves its start status behind without a decision.
-  const finishedRuns = new Set();
+  // Start statuses whose workflow run has finished. A cancelled run leaves its start
+  // status behind without a decision. Kept by status, not by run: a rerun of the
+  // workflow run keeps its run id and publishes a new start status.
+  const finishedStarts = new Set();
   const runPrefix = `${context.serverUrl}/${owner}/${repo}/actions/runs/`;
   const isInProgress = async (status) => {
     const runId = status.target_url?.startsWith(runPrefix)
       ? status.target_url.slice(runPrefix.length)
       : '';
-    if (!/^[1-9][0-9]*$/.test(runId) || finishedRuns.has(runId)) return false;
+    if (!/^[1-9][0-9]*$/.test(runId) || finishedStarts.has(status.id)) return false;
     try {
       const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
       // A queued run, such as a new attempt, may not start before the deadline.
       if (data.status === 'in_progress') return true;
-      if (data.status === 'completed') finishedRuns.add(runId);
+      if (data.status === 'completed') finishedStarts.add(status.id);
     } catch (error) {
       core.info(`Cannot read the state of workflow run ${runId}: ${error.message}`);
     }
