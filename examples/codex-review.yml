@@ -11,6 +11,7 @@ on:
         required: true
         type: string
 permissions:
+  actions: read
   contents: read
   issues: read
   pull-requests: read
@@ -23,11 +24,9 @@ jobs:
       (github.event.issue.pull_request && github.event.comment.user.id == 199175422)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # On the job, not the workflow: a skipped run (any comment not by Codex) must not
-    # cancel a running check, because GitHub shows a cancelled run as a failed check.
-    concurrency:
-      group: codex-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
-      cancel-in-progress: false
+    # No concurrency group: GitHub keeps one queued run per group and cancels the rest,
+    # and shows each cancelled run as a failed check. Overlapping runs are safe, because
+    # a run evaluates again instead of overwriting a newer decision of another run.
     steps:
       # No checkout: this privileged job must never run code from the PR.
       - uses: lakshyashastri/codex-review-gate@v0.2.0
