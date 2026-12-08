@@ -16,16 +16,8 @@ export function completedReview(body) {
   return Number.isFinite(completedAt) ? { commit: match[2], completedAt } : null;
 }
 
-export async function reviewDecision({
-  github,
-  owner,
-  repo,
-  number,
-  headSha,
-  protectedBranches = ['main'],
-  baseRef,
-  acceptRebasedReviews = false,
-}) {
+// Statuses belong to a commit, so two open PRs with the same head would share one.
+async function duplicateDecision({ github, owner, repo, number, headSha, protectedBranches }) {
   const openPulls = await github.paginate(github.rest.pulls.list, {
     owner,
     repo,
@@ -45,6 +37,28 @@ export async function reviewDecision({
       description: 'Another open PR uses this commit. Push a unique commit.',
     };
   }
+  return null;
+}
+
+export async function reviewDecision({
+  github,
+  owner,
+  repo,
+  number,
+  headSha,
+  protectedBranches = ['main'],
+  baseRef,
+  acceptRebasedReviews = false,
+}) {
+  const duplicate = await duplicateDecision({
+    github,
+    owner,
+    repo,
+    number,
+    headSha,
+    protectedBranches,
+  });
+  if (duplicate) return duplicate;
   const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
     owner,
     repo,
@@ -186,6 +200,9 @@ export const requestMarker = (sha) => `<!-- codex-review-gate: review requested 
 
 const CHECKING = 'Checking Codex review of this commit.';
 const waitMarkerDescription = (number) => `Codex review wait started (PR #${number}).`;
+// Timer markers of any PR: PRs with the same head commit and target share the context.
+const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
+const STATUS_PAGE = 100;
 // How often a run evaluates again because another run published a different decision
 // meanwhile. Runs that still disagree after that leave the check pending.
 const MAX_CONFLICT_ROUNDS = 5;
@@ -297,12 +314,20 @@ async function updateReviewStatus({
         ? `PRs from branch ${headRef}`
         : null;
     if (skipReason)
-      return { state: 'success', description: `Codex review not required for ${skipReason}.` };
+      return {
+        skip: true,
+        state: 'success',
+        description: `Codex review not required for ${skipReason}.`,
+      };
     const skipLabel = (latest.labels ?? [])
       .map((label) => label.name ?? '')
       .find((name) => skipLabels.includes(name.toLowerCase()));
     if (skipLabel)
-      return { state: 'success', description: `Codex review skipped by label ${skipLabel}.` };
+      return {
+        skip: true,
+        state: 'success',
+        description: `Codex review skipped by label ${skipLabel}.`,
+      };
     return null;
   };
   const ownStatuses = new Set();
@@ -326,37 +351,62 @@ async function updateReviewStatus({
   // Runs of the workflow overlap: there is no concurrency group, because GitHub cancels
   // queued runs of a group and shows each cancelled run as a failed check. A run whose
   // evaluation started before another run published must not overwrite that newer
-  // decision with one based on older data, so it evaluates again instead.
-  const contextStatuses = async () =>
-    (
-      await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+  // decision with one based on older data, so it evaluates again instead. GitHub has no
+  // conditional status write, so this narrows the races between runs to the moment
+  // between a check and the write that follows it; it cannot close them.
+  //
+  // GitHub lists a commit's statuses newest first, with increasing ids across all
+  // contexts. The newest id of any context marks a point in time with one request.
+  const newestStatusId = async () =>
+    (await github.rest.repos.listCommitStatusesForRef({ owner, repo, ref: headSha, per_page: 1 }))
+      .data[0]?.id ?? 0;
+  // The statuses of this context newer than `floor`. Reading stops at the first page
+  // that reaches `floor`, so a long status history costs few requests.
+  const contextStatuses = async (floor) => {
+    const found = [];
+    for (let page = 1; ; page++) {
+      const { data } = await github.rest.repos.listCommitStatusesForRef({
         owner,
         repo,
         ref: headSha,
-        per_page: 100,
-      })
-    ).filter((status) => status.context === statusContext);
-  const latestStatusId = async () =>
-    Math.max(0, ...(await contextStatuses()).map((status) => status.id ?? 0));
+        per_page: STATUS_PAGE,
+        page,
+      });
+      found.push(...data.filter((status) => status.context === statusContext && status.id > floor));
+      if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor)) return found;
+    }
+  };
+  const newest = (statuses) => statuses.reduce((a, b) => (a === null || b.id > a.id ? b : a), null);
+  // The check's latest status if it is newer than the start of this run. Every status
+  // this run reacts to is.
+  const latestSinceBaseline = async () => newest(await contextStatuses(baseline));
   // Every run starts with the CHECKING status and finishes with a decision of its own.
-  const isOtherDecision = (status, since) =>
-    status.id > since &&
-    !ownStatuses.has(status.id) &&
-    status.description !== CHECKING &&
-    status.description !== waitMarkerDescription(number);
-  const otherDecisionSince = async (since, decision) =>
-    (await contextStatuses()).some(
-      (status) =>
-        isOtherDecision(status, since) &&
-        (status.state !== decision.state || status.description !== decision.description),
-    );
-  // GitHub shows the newest status of a context. Only when that is another run's newer
-  // decision does it outrank a failure of this run.
-  const otherDecisionIsLatest = async (since) => {
-    const statuses = await contextStatuses();
-    if (!statuses.length) return false;
-    const latest = statuses.reduce((a, b) => ((b.id ?? 0) > (a.id ?? 0) ? b : a));
-    return isOtherDecision(latest, since);
+  const isDecision = (status) =>
+    status.description !== CHECKING && !WAIT_MARKER.test(status.description ?? '');
+  const isOtherDecision = (status) => !ownStatuses.has(status.id) && isDecision(status);
+  // The newest decision of another run published after `since`, if it differs from
+  // `decision`. Older decisions of that interval are superseded by it.
+  const otherDecisionSince = async (since, decision) => {
+    const other = newest((await contextStatuses(since)).filter(isOtherDecision));
+    return other && (other.state !== decision?.state || other.description !== decision?.description)
+      ? other
+      : null;
+  };
+  // A success this run disagrees with must not stay in place while it evaluates again,
+  // which can wait for a review.
+  const withdrawSuccess = async () => {
+    if ((await latestSinceBaseline())?.state !== 'success') return true;
+    return Boolean(await publish({ state: 'pending', description: CHECKING }));
+  };
+  // When this run cannot finish, a decision another run published since this run
+  // started stays in place while it is the check's latest status: it is at least as
+  // fresh as anything this run read. Otherwise `fallback` is published, fail-closed.
+  // With `keepSuccess` false, a success is not kept: this run disagrees with it.
+  const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
+    const latest = await latestSinceBaseline();
+    if (latest && isOtherDecision(latest) && (keepSuccess || latest.state !== 'success'))
+      return null;
+    return publish(fallback);
   };
   const evaluate = () =>
     reviewDecision({
@@ -369,7 +419,9 @@ async function updateReviewStatus({
       baseRef,
       acceptRebasedReviews,
     });
-  let since;
+  // The newest status when this run started. Decisions of other runs after it are at
+  // least as fresh as anything this run reads.
+  let baseline;
   try {
     let checking = false;
     let startedAt;
@@ -377,20 +429,38 @@ async function updateReviewStatus({
     let conflictRounds = 0;
     // A conflict means the runs disagree. Evaluate again, or give up fail-closed.
     const nextRound = async () => {
-      if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return true;
-      if (await publish({ state: 'pending', description: DISAGREEING })) core.info(DISAGREEING);
+      if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return withdrawSuccess();
+      // A newer decision of another run that blocks merging stays. A success does not:
+      // this run still disagrees with it.
+      if (
+        await yieldOrPublish({ state: 'pending', description: DISAGREEING }, { keepSuccess: false })
+      )
+        core.info(DISAGREEING);
       return false;
     };
     for (;;) {
       // The baseline comes first: a decision another run publishes after the PR snapshot
       // below must count as newer than this round.
-      since = await latestStatusId();
+      const since = await newestStatusId();
+      baseline ??= since;
       const latest = await getPull();
       if (!isCurrentPull(latest)) return;
       let decision = skipDecision(latest);
+      // PRs that share the head commit share the status, so a skip of one PR must not
+      // pass the other. The evaluation then reports the duplicate.
+      if (
+        decision &&
+        (await duplicateDecision({ github, owner, repo, number, headSha, protectedBranches }))
+      )
+        decision = null;
       if (!decision) {
         if (!checking) {
-          if (!(await publish({ state: 'pending', description: CHECKING }))) return;
+          // A decision another run published since this run started stays visible: the
+          // start status would hide it, and a failure of this run then replaces it. One
+          // newer than this round's PR snapshot needs a new snapshot first.
+          const other = await otherDecisionSince(baseline);
+          if (other && other.id > since) continue;
+          if (!other && !(await publish({ state: 'pending', description: CHECKING }))) return;
           checking = true;
         }
         decision = await evaluate();
@@ -398,10 +468,14 @@ async function updateReviewStatus({
       if (decision.changed && requester && requestReview && !decision.requested) {
         // Only the runs of a few events ask (see runGate), so overlapping runs rarely both
         // ask. Evaluate once more right before asking: the review may have completed, or
-        // someone may have asked meanwhile.
+        // someone may have asked meanwhile. GitHub cannot create a comment only if none
+        // exists, so two runs that both pass this check still both ask.
         decision = await evaluate();
         if (decision.changed && !decision.requested) {
-          if (!(await isCurrent())) return;
+          const fresh = await getPull();
+          if (!isCurrentPull(fresh)) return;
+          // A skip label added meanwhile: the next round publishes the skip instead.
+          if (skipDecision(fresh)) continue;
           // Codex ignores review requests from bots, so this uses the consumer's user token.
           // The marker makes the request idempotent per head commit.
           await requester.rest.issues.createComment({
@@ -443,35 +517,37 @@ async function updateReviewStatus({
         await sleep(5000);
         continue;
       }
+      if (decision.skip) {
+        // The skip conditions, read again right before the skip success is published.
+        const fresh = await getPull();
+        if (!isCurrentPull(fresh)) return;
+        if (skipDecision(fresh)?.description !== decision.description) continue;
+      }
       // Checked before and after publishing: the other run may publish in between.
       if (await otherDecisionSince(since, decision)) {
+        checking = true;
         if (await nextRound()) continue;
         return;
       }
       if (!(await publish(decision))) return;
       core.info(decision.description);
       if (!(await otherDecisionSince(since, decision))) return;
-      // This decision may be the stale one. A success must not stay in place while
-      // the next round evaluates, which can wait for a review.
-      if (
-        decision.state === 'success' &&
-        !(await publish({ state: 'pending', description: CHECKING }))
-      )
-        return;
       checking = true;
       if (!(await nextRound())) return;
     }
   } catch (error) {
-    // A decision another run published after this run started its evaluation is newer
-    // than this failure and stays, but only while it is still the latest status: this
-    // run may have overwritten it already. If that cannot be checked, the error is
-    // published.
-    const newer = since !== undefined && (await otherDecisionIsLatest(since).catch(() => false));
-    if (!newer)
-      await publish({
-        state: 'error',
-        description: 'Unable to verify Codex review. Re-run this workflow.',
-      });
+    const unable = {
+      state: 'error',
+      description: 'Unable to verify Codex review. Re-run this workflow.',
+    };
+    // If the statuses cannot be read, the error is published.
+    const yielded =
+      baseline !== undefined &&
+      (await yieldOrPublish(unable).then(
+        () => true,
+        () => false,
+      ));
+    if (!yielded) await publish(unable);
     throw error;
   }
 }

@@ -69,7 +69,6 @@ function setup({
   sleep,
   statusHistory = [],
 } = {}) {
-  let nextStatusId = 1000;
   const api = {
     openPulls: vi.fn().mockResolvedValue(openPulls),
     timeline: vi.fn().mockResolvedValue([]),
@@ -79,14 +78,19 @@ function setup({
     commentReactions: vi.fn().mockResolvedValue(commentReactions),
     commit: vi.fn().mockResolvedValue({ data: { sha: HEAD } }),
     pull: vi.fn().mockResolvedValue({ data: pull }),
-    statuses: vi
-      .fn()
-      .mockImplementation(({ ref }) =>
-        Promise.resolve(statusHistory.filter((status) => status.sha === ref)),
-      ),
+    // Like GitHub: newest first, one page at a time.
+    statuses: vi.fn().mockImplementation(({ ref, page = 1, per_page = 30 }) =>
+      Promise.resolve({
+        data: statusHistory
+          .filter((status) => status.sha === ref)
+          .sort((a, b) => b.id - a.id)
+          .slice((page - 1) * per_page, page * per_page),
+      }),
+    ),
     status: vi.fn().mockImplementation((status) => {
       const data = {
-        id: nextStatusId++,
+        // Like GitHub, a new status gets a higher id than every earlier one.
+        id: Math.max(999, ...statusHistory.map((entry) => entry.id)) + 1,
         ...status,
         creator: { id: ACTIONS_BOT_ID },
         created_at: new Date(now()).toISOString(),
@@ -96,7 +100,17 @@ function setup({
     }),
   };
   const github = {
-    paginate: vi.fn((method, options) => method(options)),
+    // Like Octokit: reads page after page until one is not full.
+    paginate: vi.fn(async (method, options) => {
+      const first = await method(options);
+      if (Array.isArray(first)) return first;
+      const all = [...first.data];
+      for (let page = 2, { data } = first; data.length === (options.per_page ?? 30); page++) {
+        ({ data } = await method({ ...options, page }));
+        all.push(...data);
+      }
+      return all;
+    }),
     graphql: vi.fn().mockResolvedValue({ node: { editor: { databaseId: CODEX_BOT_ID } } }),
     rest: {
       issues: { listComments: api.comments, listEventsForTimeline: api.timeline },
@@ -475,6 +489,8 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
+      // The other run's success, which this run disagreed with, is withdrawn first.
+      ['pending', CHECKING],
       ['success', REVIEWED],
     ]);
   });
@@ -493,6 +509,7 @@ describe('overlapping runs', () => {
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       ['pending', WAITING],
+      ['pending', CHECKING],
       ['success', REVIEWED],
     ]);
   });
@@ -544,15 +561,14 @@ describe('overlapping runs', () => {
   it('leaves the check pending when the runs keep disagreeing', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
-    let id = 5000;
     fixture.api.comments.mockImplementation(async () => {
-      statusHistory.push(otherRun({ id: id++ }));
+      statusHistory.push(otherRun({ id: Math.max(...statusHistory.map((s) => s.id)) + 1 }));
       return [];
     });
     await fixture.run();
     expect(fixture.api.comments).toHaveBeenCalledTimes(6);
     expect(states(fixture)).toEqual([
-      ['pending', CHECKING],
+      ...Array(6).fill(['pending', CHECKING]),
       ['pending', 'Overlapping gate runs disagree. Re-run this workflow.'],
     ]);
   });
@@ -573,9 +589,9 @@ describe('overlapping runs', () => {
       return response;
     });
     await fixture.run();
+    // The other run's pending decision is newer than the skip success and stays.
     expect(states(fixture)).toEqual([
       ['success', 'Codex review skipped by label skip-codex.'],
-      ['pending', CHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -613,6 +629,7 @@ describe('overlapping runs', () => {
     });
     await fixture.run();
     expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
       ['pending', CHECKING],
       ['success', skipped],
     ]);
@@ -653,11 +670,147 @@ describe('overlapping runs', () => {
   it('publishes the error when it cannot check for a newer decision', async () => {
     const fixture = setup();
     fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
-    fixture.api.statuses.mockResolvedValueOnce([]).mockRejectedValue(new Error('down'));
+    fixture.api.statuses
+      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [] })
+      .mockRejectedValue(new Error('down'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
     );
+  });
+
+  it('keeps a decision published before its start status when it then fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    let reads = 0;
+    fixture.api.pull.mockImplementation(async () => {
+      // Another run decides right after this run read its baseline.
+      if (++reads === 2) statusHistory.push(otherRun());
+      return { data: PULL };
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([]);
+  });
+
+  it('keeps the decision it evaluated again for when the next round fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const duplicate = 'Another open PR uses this commit. Push a unique commit.';
+    fixture.api.comments
+      .mockImplementationOnce(async () => {
+        statusHistory.push(otherRun({ state: 'pending', description: duplicate }));
+        return [];
+      })
+      .mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([['pending', CHECKING]]);
+  });
+
+  it('keeps a newer pending decision when the runs keep disagreeing', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const duplicate = 'Another open PR uses this commit. Push a unique commit.';
+    fixture.api.comments.mockImplementation(async () => {
+      statusHistory.push(
+        otherRun({
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+          state: 'pending',
+          description: duplicate,
+        }),
+      );
+      return [];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(6);
+    expect(states(fixture)).toEqual([['pending', CHECKING]]);
+  });
+
+  it('does not take the timer marker of another PR for a decision', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(
+        otherRun({ state: 'pending', description: 'Codex review wait started (PR #4).' }),
+      );
+      throw new Error('API unavailable');
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
+  it('reads only the newest page of a long status history', async () => {
+    const statusHistory = Array.from({ length: 1000 }, (_, i) => ({
+      id: i + 1,
+      sha: HEAD,
+      context: 'ci',
+      state: 'success',
+    }));
+    const fixture = setup({ statusHistory });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+    for (const [request] of fixture.api.statuses.mock.calls) expect(request.page ?? 1).toBe(1);
+  });
+
+  it('compares with the newest decision of another run only', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(
+        otherRun({
+          id: 2000,
+          state: 'pending',
+          description: 'Another open PR uses this commit. Push a unique commit.',
+        }),
+        otherRun({ id: 2001, state: 'pending', description: WAITING }),
+      );
+      return [];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('does not skip a PR whose head commit another open PR uses', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex'],
+      pull: { ...PULL, labels: [{ name: 'skip-codex' }] },
+      openPulls: [{ number: 4, head: { sha: HEAD }, base: { ref: 'dev' } }],
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', 'Another open PR uses this commit. Push a unique commit.'],
+    ]);
+  });
+
+  it('does not publish a skip success when the label is gone right before', async () => {
+    const statusHistory = [];
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    fixture.api.pull.mockResolvedValue({ data: labelled });
+    fixture.api.openPulls.mockImplementationOnce(async () => {
+      // The duplicate check runs between reading the label and the check right before
+      // publishing. The label is removed meanwhile.
+      fixture.api.pull.mockResolvedValue({ data: PULL });
+      return [];
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
   });
 });
 
@@ -1397,6 +1550,16 @@ describe('rebased reviews', () => {
   const requesterMock = () => ({
     rest: { issues: { createComment: vi.fn().mockResolvedValue({ data: {} }) } },
   });
+  // Exactly one request, for this PR and its head.
+  const expectRequest = (requester) => {
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    expect(requester.rest.issues.createComment).toHaveBeenCalledWith({
+      owner: 'example',
+      repo: 'game',
+      issue_number: 3,
+      body: `@codex review\n\n${requestMarker(HEAD)}`,
+    });
+  };
 
   it('parses the boolean option strictly', () => {
     expect(parseBoolean('x', 'true')).toBe(true);
@@ -1505,7 +1668,7 @@ describe('rebased reviews', () => {
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
     fixture.context.payload = codexComment(OLD_ROW_BODY);
     await fixture.run();
-    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    expectRequest(requester);
   });
 
   it('requests when the skip label is removed', async () => {
@@ -1521,7 +1684,7 @@ describe('rebased reviews', () => {
       pull_request: { number: 3 },
     };
     await fixture.run();
-    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    expectRequest(requester);
   });
 
   it('requests for the original PR when its duplicate closes', async () => {
@@ -1535,10 +1698,7 @@ describe('rebased reviews', () => {
     }));
     fixture.context.payload = { action: 'closed', pull_request: duplicate };
     await fixture.run();
-    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
-    expect(requester.rest.issues.createComment).toHaveBeenCalledWith(
-      expect.objectContaining({ issue_number: 3 }),
-    );
+    expectRequest(requester);
   });
 
   it('requests from a manual run', async () => {
@@ -1546,7 +1706,7 @@ describe('rebased reviews', () => {
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
     fixture.context.payload = { inputs: { pr: '3' } };
     await fixture.run();
-    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    expectRequest(requester);
   });
 
   it('does not request when the head moves right before the request', async () => {
@@ -1558,6 +1718,29 @@ describe('rebased reviews', () => {
     }));
     await fixture.run();
     expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('does not request when a skip label is added right before the request', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({
+      newPatch: '@@ -1 +1 @@\n+other',
+      requester,
+      skipLabels: ['skip-codex'],
+    });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      fixture.api.pull.mockResolvedValue({
+        data: { ...PULL, labels: [{ name: 'skip-codex' }] },
+      });
+      return [OLD_SUMMARY];
+    });
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: 'Codex review skipped by label skip-codex.',
+      }),
+    );
   });
 
   it('does not request when the review completed meanwhile', async () => {
