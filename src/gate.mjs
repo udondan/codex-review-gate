@@ -388,11 +388,15 @@ async function updateReviewStatus({
   const isOtherDecision = (status) => !ownStatuses.has(status.id) && isDecision(status);
   // The newest decision of another run published after `since`, if it differs from
   // `decision`. Older decisions of that interval are superseded by it.
+  // Decisions of other runs this run disagreed with. A failure of this run must not
+  // leave such a success in place.
+  const disputed = new Set();
   const otherDecisionSince = async (since, decision) => {
     const other = newest((await contextStatuses(since)).filter(isOtherDecision));
-    return other && (other.state !== decision?.state || other.description !== decision?.description)
-      ? other
-      : null;
+    if (!other || (other.state === decision?.state && other.description === decision?.description))
+      return null;
+    if (decision) disputed.add(other.id);
+    return other;
   };
   // A success this run disagrees with must not stay in place while it evaluates again,
   // which can wait for a review.
@@ -403,7 +407,8 @@ async function updateReviewStatus({
   // When this run cannot finish, a decision another run published since this run
   // started stays in place while it is the check's latest status: it is at least as
   // fresh as anything this run read. Otherwise `fallback` is published, fail-closed.
-  // With `keepSuccess` false, a success is not kept: this run disagrees with it. A skip
+  // A success this run disputed is never kept. With `keepSuccess` false, no success is
+  // kept: this run disagrees with it. A skip
   // success is never kept: its label may be gone, and this run cannot check that now.
   const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
     const latest = await latestSinceBaseline();
@@ -411,7 +416,10 @@ async function updateReviewStatus({
     if (
       latest &&
       isOtherDecision(latest) &&
-      !(success && (!keepSuccess || SKIP_DESCRIPTION.test(latest.description ?? '')))
+      !(
+        success &&
+        (!keepSuccess || disputed.has(latest.id) || SKIP_DESCRIPTION.test(latest.description ?? ''))
+      )
     )
       return null;
     return publish(fallback);

@@ -728,6 +728,25 @@ describe('overlapping runs', () => {
     expect(states(fixture)).toEqual([['pending', CHECKING]]);
   });
 
+  it('does not keep a success it disagreed with when withdrawing it fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const read = fixture.api.statuses.getMockImplementation();
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun());
+      // The conflict check reads the statuses; the read to withdraw the success fails.
+      fixture.api.statuses
+        .mockImplementationOnce(read)
+        .mockRejectedValueOnce(new Error('API unavailable'));
+      return [];
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
   it('does not keep a skip success of another run when it fails', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });
