@@ -251,7 +251,9 @@ export async function pullChanges({ github, owner, repo, baseRef, sha }) {
 // A GitHub-created status timestamp survives workflow cancellation/reruns and is
 // scoped to this PR, commit (the status API ref), and target (the status context).
 // Never infer review age from commit dates, comment edits, or an untrusted status.
-async function waitStartedAt({ github, context, number, headSha, statusContext, publish, now }) {
+// `readStatuses` reads the whole status history of the context and fails rather than
+// return a read that statuses arriving meanwhile left incomplete.
+async function waitStartedAt({ context, number, statusContext, readStatuses, publish, now }) {
   const { owner, repo } = context.repo;
   const description = waitMarkerDescription(number);
   const runPrefix = `${context.serverUrl}/${owner}/${repo}/actions/runs/`;
@@ -268,29 +270,16 @@ async function waitStartedAt({ github, context, number, headSha, statusContext, 
       throw new Error('Invalid GitHub timestamp for the review timeout clock.');
     return value;
   };
-  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-    owner,
-    repo,
-    ref: headSha,
-    per_page: 100,
-  });
-  const markers = statuses.filter(isMarker);
+  const markers = (await readStatuses()).filter(isMarker);
   if (markers.length) return Math.min(...markers.map(timestamp));
   const response = await publish({ state: 'pending', description });
   if (!response) return null; // The PR moved or closed before the clock was recorded.
   if (!isMarker(response.data))
     throw new Error('Review timeouts require statuses created by the GitHub Actions token.');
-  // Another run can record its clock while this one reads the history, and a status
-  // published during the read can be missed. Every such marker is older than this one,
-  // so a second read finds it, and the earliest marker sets the deadline.
-  const recorded = (
-    await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-      owner,
-      repo,
-      ref: headSha,
-      per_page: 100,
-    })
-  ).filter(isMarker);
+  // Another run can record its clock after this one read the history. Every such marker
+  // is older than this one, so a second read finds it, and the earliest marker sets the
+  // deadline.
+  const recorded = (await readStatuses()).filter(isMarker);
   return Math.min(timestamp(response.data), ...recorded.map(timestamp));
 }
 
@@ -354,10 +343,14 @@ async function updateReviewStatus({
   };
   const ownStatuses = new Set();
   // Writes whose response was lost: GitHub may have stored the status anyway, without
-  // this run learning its id. A stored one is recognised by its content.
-  const lostWrites = new Set();
+  // this run learning its id. A stored one is recognised by its content, and by an id
+  // above the newest status this run compared before the write: an older status with
+  // the same content is another run's. A newer one may be either, and counts as own,
+  // fail-closed.
+  const lostWrites = new Map();
   const writeKey = (status) => `${status.state}\n${status.description}\n${status.target_url}`;
-  const isOwn = (status) => ownStatuses.has(status.id) || lostWrites.has(writeKey(status));
+  const isOwn = (status) =>
+    ownStatuses.has(status.id) || status.id > (lostWrites.get(writeKey(status)) ?? Infinity);
   const publish = async (result) => {
     if (!(await isCurrent())) return null;
     const status = {
@@ -378,7 +371,8 @@ async function updateReviewStatus({
         ...status,
       });
     } catch (error) {
-      lostWrites.add(writeKey(status));
+      const key = writeKey(status);
+      lostWrites.set(key, Math.min(lostWrites.get(key) ?? Infinity, comparedUpTo));
       throw error;
     }
     if (response?.data?.id !== undefined) ownStatuses.add(response.data.id);
@@ -450,6 +444,8 @@ async function updateReviewStatus({
     status.description === RECHECKING ||
     status.description === LEGACY_CHECKING;
   const isDecision = (status) => !isRunning(status) && !WAIT_MARKER.test(status.description ?? '');
+  const isStart = (status) =>
+    status.description === CHECKING || status.description === LEGACY_CHECKING;
   const isOtherDecision = (status) => !isOwn(status) && isDecision(status);
   // Another run started since `since`: it evaluates newer data than this round.
   // A start status followed by a decision of another run counts as finished; that
@@ -514,7 +510,9 @@ async function updateReviewStatus({
   // success is never kept: its label may be gone, and this run cannot check that now.
   const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
     const latest = await latestSinceBaseline();
-    if (latest && !isOwn(latest) && isRunning(latest)) return null;
+    // Only a start status: a run that published RECHECKING may have been cancelled
+    // before deciding, and nothing would replace it then.
+    if (latest && !isOwn(latest) && isStart(latest)) return null;
     const success = latest?.state === 'success';
     if (
       latest &&
@@ -612,6 +610,9 @@ async function updateReviewStatus({
             if (!started) return;
             ownStart = started.data?.id;
           }
+          // A run that kept another decision in place has no start status. Other runs
+          // never hand off to it, so it hands off to any run that starts after this round.
+          ownStart ??= since;
           preserved = other;
           checking = true;
         }
@@ -668,11 +669,10 @@ async function updateReviewStatus({
             return;
           }
           startedAt = await waitStartedAt({
-            github,
             context,
             number,
-            headSha,
             statusContext,
+            readStatuses: () => contextStatuses(0),
             publish,
             now,
           });
