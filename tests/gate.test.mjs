@@ -634,15 +634,17 @@ describe('overlapping runs', () => {
     let reads = 0;
     fixture.api.pull.mockImplementation(async () => {
       if (++reads < 2) return { data: labelled };
-      if (reads === 2) {
-        // The label is removed and that run publishes right after this snapshot.
+      if (reads === 2)
+        // Another run publishes right after this snapshot, and the label is removed.
         statusHistory.push(otherRun({ state: 'pending', description: WAITING }));
-        return { data: labelled };
-      }
-      return { data: PULL };
+      // The check right before the skip still sees the label: only the comparison with
+      // the other run's decision stops the skip.
+      return { data: reads <= 3 ? labelled : PULL };
     });
     await fixture.run();
     expect(states(fixture)).not.toContainEqual(['success', skipped]);
+    // The next round evaluates the review.
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'pending', description: WAITING }),
     );
@@ -1372,10 +1374,19 @@ describe('overlapping runs', () => {
     });
     fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
-    expect(states(fixture).at(-1)).toEqual([
-      'error',
-      'Unable to verify Codex review. Re-run this workflow.',
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      // The restore, then the error because the read after it failed.
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
     ]);
+    const restore = fixture.api.status.mock.invocationCallOrder[1];
+    const failedReads = fixture.api.statuses.mock.results
+      .map((result, i) => [result, fixture.api.statuses.mock.invocationCallOrder[i]])
+      .filter(([result, order]) => order > restore && result.type === 'return')
+      .map(([result]) => result.value);
+    await expect(Promise.any(failedReads)).rejects.toThrow();
+    expect(failedReads.length).toBeGreaterThan(0);
   });
 
   it('fails instead of reading pages without end', async () => {
