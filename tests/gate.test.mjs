@@ -1331,6 +1331,7 @@ describe('rebased reviews', () => {
     comments = [OLD_SUMMARY],
     accept = true,
     requester = null,
+    skipLabels = [],
     files,
   } = {}) {
     const fixture = setup({ comments, reactions: [THUMB] });
@@ -1366,6 +1367,7 @@ describe('rebased reviews', () => {
         protectedBranches: ['dev', 'main'],
         acceptRebasedReviews: accept,
         requester,
+        skipLabels,
         sleep: () => Promise.resolve(),
       });
     return { ...fixture, run };
@@ -1458,6 +1460,10 @@ describe('rebased reviews', () => {
     ['a completed summary by someone else', codexComment(OLD_ROW_BODY, { id: 1, login: 'x' })],
     ['a deleted Codex summary', codexComment(OLD_ROW_BODY, BOT, 'deleted')],
     ['a label change', { action: 'labeled', pull_request: { number: 3 } }],
+    [
+      'the removal of another label',
+      { action: 'unlabeled', label: { name: 'bug' }, pull_request: { number: 3 } },
+    ],
     ['a description edit', { action: 'edited', pull_request: { number: 3 } }],
   ])('leaves the request to the run of the push, not of %s', async (_label, payload) => {
     const requester = requesterMock();
@@ -1476,6 +1482,22 @@ describe('rebased reviews', () => {
     const requester = requesterMock();
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
     fixture.context.payload = codexComment(OLD_ROW_BODY);
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+  });
+
+  it('requests when the skip label is removed', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({
+      newPatch: '@@ -1 +1 @@\n+other',
+      requester,
+      skipLabels: ['skip-codex'],
+    });
+    fixture.context.payload = {
+      action: 'unlabeled',
+      label: { name: 'Skip-Codex' },
+      pull_request: { number: 3 },
+    };
     await fixture.run();
     expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
   });

@@ -506,13 +506,17 @@ export default async function runGate({
   if (!Number.isSafeInteger(number) || number <= 0)
     throw new Error('A valid PR number is required.');
   const numbers = new Set([number]);
-  // The run of the event that brought the head asks, and so does the run of Codex
-  // completing its summary: a review still running at the push hides whether the
-  // changes differ until it completes, when no push-event run is left to ask.
+  // The run of the event that brought the head asks. So do the runs of the events that
+  // end a state in which the push-event run could not ask: Codex completing its summary
+  // (a review still running at the push hides whether the changes differ) and the
+  // removal of a skip label (the push-event run published the skip).
   const requestsReview =
     context.payload.inputs?.pr !== undefined ||
     (context.payload.pull_request !== undefined &&
       REQUESTING_ACTIONS.includes(context.payload.action)) ||
+    (context.payload.pull_request !== undefined &&
+      context.payload.action === 'unlabeled' &&
+      skipLabels.includes((context.payload.label?.name ?? '').toLowerCase())) ||
     (context.payload.comment?.user?.id === CODEX_BOT_ID &&
       ['created', 'edited'].includes(context.payload.action) &&
       completedReview(context.payload.comment.body) !== null);

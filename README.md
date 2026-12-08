@@ -4,7 +4,7 @@ Make a completed Codex review of the latest PR commit a required GitHub status.
 
 An independent, MIT-licensed community GitHub Action. It reads the review evidence produced by Codex's GitHub integration and publishes `Codex review (<target branch>)`. Use GitHub's **Require conversation resolution** setting alongside it to block merging while review threads remain unresolved.
 
-The gate works on GitHub.com and has no connection to your application's language, framework, dependencies or test runner. Codex must already be configured to review your repository; this action checks reviews and does not request them.
+The gate works on GitHub.com and has no connection to your application's language, framework, dependencies or test runner. Codex must already be configured to review your repository; this action checks reviews and requests one only when `review-request-token` is set (see [Rebased pull requests](#rebased-pull-requests)).
 
 ## Install
 
@@ -96,7 +96,7 @@ Only people with triage or write access can label PRs, so outside contributors c
 
 Rebasing a PR onto its target branch creates a new head commit, so a strict gate needs a fresh Codex review after every rebase, even when the PR's own changes are the same. With `accept-rebased-reviews: true`, the gate compares the changes of the reviewed commit and of the current head, each against its merge base with the target branch. If they are identical apart from shifted line numbers, the earlier review counts: “Codex reviewed an earlier commit with the same changes.”
 
-If the changes differ, for example after resolving a conflict, the PR waits for a new review. Set `review-request-token` to a user token (for example a fine-grained personal access token with pull request write access, stored as a secret) and the gate comments `@codex review` once per head commit. Only the run of the push that brought the head (`opened`, `reopened` or `synchronize`), the run of Codex completing its review summary, or a manual run posts the request, so most overlapping runs do not ask. The summary run covers a push made while the previous review was still running: whether the changes differ is only known once that review completes. Each run checks again right before asking, but two of these runs can still overlap and both ask. A bot token does not work, because Codex ignores requests from bots. No request is made when someone already asked for a review after the head commit.
+If the changes differ, for example after resolving a conflict, the PR waits for a new review. Set `review-request-token` to a user token (for example a fine-grained personal access token with pull request write access, stored as a secret) and the gate comments `@codex review` once per head commit. Only the run of the push that brought the head (`opened`, `reopened` or `synchronize`), the run of Codex completing its review summary, the run of removing a skip label, or a manual run posts the request, so most overlapping runs do not ask. The summary run covers a push made while the previous review was still running: whether the changes differ is only known once that review completes. The label run covers a push made while a skip label was set. Each run checks again right before asking, but two of these runs can still overlap and both ask. A bot token does not work, because Codex ignores requests from bots. No request is made when someone already asked for a review after the head commit.
 
 ```yaml
 accept-rebased-reviews: true
