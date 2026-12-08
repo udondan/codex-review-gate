@@ -1441,6 +1441,9 @@ describe('overlapping runs', () => {
     // right before publishing does not.
     fixture.api.pull.mockImplementation(async () => ({ data: reads++ % 2 ? labelled : PULL }));
     await fixture.run();
+    // The run reads the PR once before its loop and checks the skip conditions again
+    // for each of the five changes before it evaluates the review instead.
+    expect(fixture.api.pull).toHaveBeenCalledTimes(14);
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       ['pending', WAITING],
@@ -1458,6 +1461,9 @@ describe('overlapping runs', () => {
       return { data: read > 10 || read % 2 ? labelled : PULL };
     });
     await fixture.run();
+    // The run reads the PR once before its loop and checks the skip conditions again
+    // for each of the five changes before it evaluates the review instead.
+    expect(fixture.api.pull).toHaveBeenCalledTimes(14);
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       ['pending', WAITING],
@@ -1910,6 +1916,7 @@ describe('optional review timeout', () => {
 
   it.each([
     ['has finished', (api) => api.workflowRun.mockResolvedValue({ data: { status: 'completed' } })],
+    ['is queued', (api) => api.workflowRun.mockResolvedValue({ data: { status: 'queued' } })],
     ['cannot be read', (api) => api.workflowRun.mockRejectedValue(new Error('Not Found'))],
   ])('keeps waiting when the run of a newer start %s', async (_label, arrange) => {
     const statusHistory = [];

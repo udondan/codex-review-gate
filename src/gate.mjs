@@ -491,8 +491,9 @@ async function updateReviewStatus({
     if (!/^[1-9][0-9]*$/.test(runId) || finishedRuns.has(runId)) return false;
     try {
       const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
-      if (data.status !== 'completed') return true;
-      finishedRuns.add(runId);
+      // A queued run, such as a new attempt, may not start before the deadline.
+      if (data.status === 'in_progress') return true;
+      if (data.status === 'completed') finishedRuns.add(runId);
     } catch (error) {
       core.info(`Cannot read the state of workflow run ${runId}: ${error.message}`);
     }
