@@ -587,11 +587,16 @@ async function updateReviewStatus({
         });
         if (hidden.state !== 'success' || !restored) return restored;
         // A decision another run published between the read above and this write is
-        // now hidden under the restored success, which it may reject: fail closed then,
-        // and when this run cannot check that, too.
+        // now hidden under the restored success, which it may reject; a run that started
+        // since evaluates newer data. Fail closed then, and when this run cannot check
+        // that, too.
         const overwritten = await contextStatuses(latest.id).then(
           (newer) =>
-            newer.some((status) => isOtherDecision(status) && status.id < restored.data.id),
+            newer.some(
+              (status) =>
+                !isOwn(status) &&
+                (isDecision(status) ? status.id < restored.data.id : isStart(status)),
+            ),
           () => true,
         );
         return overwritten ? publish(fallback) : restored;

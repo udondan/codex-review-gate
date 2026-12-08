@@ -1373,6 +1373,28 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('fails closed when another run starts while it restores a hidden success', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const nextId = () => Math.max(999, ...statusHistory.map((s) => s.id)) + 1;
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.description === CHECKING) statusHistory.push(otherRun({ id: nextId() }));
+      const response = await publish(status);
+      // A third run starts right after the restore.
+      if (status.state === 'success')
+        statusHistory.push(otherRun({ id: nextId(), state: 'pending', description: CHECKING }));
+      return response;
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
   it('fails closed when it cannot check a restored success', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });
