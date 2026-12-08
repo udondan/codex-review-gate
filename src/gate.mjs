@@ -386,6 +386,11 @@ async function updateReviewStatus({
   const isDecision = (status) =>
     status.description !== CHECKING && !WAIT_MARKER.test(status.description ?? '');
   const isOtherDecision = (status) => !ownStatuses.has(status.id) && isDecision(status);
+  // Another run started since `since`: it evaluates newer data than this round.
+  const otherStartedSince = async (since) =>
+    (await contextStatuses(since)).some(
+      (status) => !ownStatuses.has(status.id) && status.description === CHECKING,
+    );
   // The newest decision of another run published after `since`, if it differs from
   // `decision`. Older decisions of that interval are superseded by it.
   // Decisions of other runs this run disagreed with. A failure of this run must not
@@ -579,8 +584,13 @@ async function updateReviewStatus({
         if (holds === null) return;
         if (!holds) continue;
       }
-      // Checked before and after publishing: the other run may publish in between.
-      if (await otherDecisionSince(since, decision)) {
+      // Checked before and after publishing: the other run may publish in between. A
+      // success also waits for a run that started since this round: its data is newer,
+      // and until it decides, its start status must not be replaced by a stale success.
+      if (
+        (await otherDecisionSince(since, decision)) ||
+        (decision.state === 'success' && (await otherStartedSince(since)))
+      ) {
         checking = true;
         if (await nextRound()) continue;
         return;
@@ -668,6 +678,8 @@ export default async function runGate({
       completedReview(context.payload.comment.body) !== null);
   // A duplicate PR may have made another PR's shared status pending. Refresh the
   // original when the duplicate closes or moves to a different head commit.
+  const sender = context.payload.sender?.login;
+  const requestingRefreshes = new Set();
   const affectedHeads = [context.payload.before, context.payload.pull_request?.head?.sha].filter(
     Boolean,
   );
@@ -678,8 +690,12 @@ export default async function runGate({
       per_page: 100,
     });
     for (const pull of pulls) {
-      if (affectedHeads.includes(pull.head.sha) && protectedBranches.includes(pull.base.ref))
-        numbers.add(pull.number);
+      if (!affectedHeads.includes(pull.head.sha) || !protectedBranches.includes(pull.base.ref))
+        continue;
+      numbers.add(pull.number);
+      // Whoever opens a PR with the same head can close it again. Only the refreshed
+      // PR's own author makes its run ask for a review with the configured token.
+      if (sender !== undefined && pull.user?.login === sender) requestingRefreshes.add(pull.number);
     }
   }
   const results = await Promise.allSettled(
@@ -698,7 +714,7 @@ export default async function runGate({
         requester,
         // A PR refreshed because its duplicate closed or moved was blocked by that
         // duplicate when its own push came, so its push-event run could not ask.
-        requestReview: pr === number ? requestsReview : true,
+        requestReview: pr === number ? requestsReview : requestingRefreshes.has(pr),
         now,
         sleep,
       }),

@@ -774,6 +774,21 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('evaluates again before a success when another run started meanwhile', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun({ state: 'pending', description: CHECKING }));
+      return [SUMMARY];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(2);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
   it('withdraws a success it disputed when another run publishes it again', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
@@ -1883,18 +1898,26 @@ describe('rebased reviews', () => {
     expectRequest(requester);
   });
 
-  it('requests for the original PR when its duplicate closes', async () => {
+  it.each([
+    ['its author', 'author', true],
+    ['someone else', 'stranger', false],
+  ])('requests for the original PR when %s closes its duplicate', async (_label, sender, asks) => {
     const requester = requesterMock();
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
-    const original = { ...PULL, number: 3 };
-    const duplicate = { ...PULL, number: 4, state: 'closed' };
+    const original = { ...PULL, number: 3, user: { login: 'author' } };
+    const duplicate = { ...PULL, number: 4, state: 'closed', user: { login: sender } };
     fixture.api.openPulls.mockResolvedValue([original]);
     fixture.api.pull.mockImplementation(async ({ pull_number }) => ({
       data: pull_number === 3 ? original : duplicate,
     }));
-    fixture.context.payload = { action: 'closed', pull_request: duplicate };
+    fixture.context.payload = {
+      action: 'closed',
+      pull_request: duplicate,
+      sender: { login: sender },
+    };
     await fixture.run();
-    expectRequest(requester);
+    if (asks) expectRequest(requester);
+    else expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
   });
 
   it('requests from a manual run', async () => {
