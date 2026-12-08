@@ -946,6 +946,60 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('finds a decision when statuses keep arriving while it reads pages', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const read = fixture.api.statuses.getMockImplementation();
+    fixture.api.comments.mockImplementationOnce(async () => {
+      const top = Math.max(...statusHistory.map((s) => s.id));
+      for (let i = 1; i <= 150; i++)
+        statusHistory.push({ id: top + i, sha: HEAD, context: 'ci', state: 'success' });
+      const ci = (id) => ({ id, sha: HEAD, context: 'ci', state: 'success' });
+      const bursts = new Set();
+      fixture.api.statuses.mockImplementation(async (options) => {
+        // Two bursts while one read pages: the decision is among the newest page of
+        // the first burst, which the second burst pushes past the first page.
+        if (options.page === 2 && !bursts.has(2)) {
+          bursts.add(2);
+          for (let i = 151; i <= 200; i++) statusHistory.push(ci(top + i));
+          statusHistory.push(otherRun({ id: top + 201 }));
+          for (let i = 202; i <= 300; i++) statusHistory.push(ci(top + i));
+        }
+        if (options.page === 3 && !bursts.has(3)) {
+          bursts.add(3);
+          for (let i = 301; i <= 400; i++) statusHistory.push(ci(top + i));
+        }
+        return read(options);
+      });
+      return [];
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('does not wait for a run that started and agreed', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      const top = Math.max(...statusHistory.map((s) => s.id));
+      statusHistory.push(
+        otherRun({ id: top + 1, state: 'pending', description: CHECKING }),
+        otherRun({ id: top + 2 }),
+      );
+      return [SUMMARY];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
   it('finds a decision published while it reads later status pages', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
@@ -1002,6 +1056,7 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['success', REVIEWED],
     ]);
+    expect(fixture.api.statuses.mock.calls.length).toBeGreaterThan(0);
     for (const [request] of fixture.api.statuses.mock.calls) expect(request.page ?? 1).toBe(1);
   });
 
@@ -1416,6 +1471,27 @@ describe('optional review timeout', () => {
     // The second success is withdrawn right after the sleep it was published in.
     const withdrawn = fixture.api.status.mock.invocationCallOrder[3];
     expect(withdrawn).toBeLessThan(fixture.sleep.mock.invocationCallOrder[1]);
+  });
+
+  it('stops waiting when a newer run starts', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: CHECKING_TEXT,
+      });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(fixture.sleep).toHaveBeenCalledTimes(1);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+    ]);
   });
 
   it.each([719_000, 720_000])(

@@ -374,18 +374,25 @@ async function updateReviewStatus({
         page,
       })
     ).data;
-  const contextStatuses = async (floor) => {
-    const all = [];
+  const scanStatuses = async (floor) => {
+    const statuses = [];
     for (let page = 1; ; page++) {
       const data = await readStatusPage(page);
-      all.push(...data);
-      if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor)) break;
+      statuses.push(...data);
+      if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor))
+        return { statuses, pages: page };
     }
-    // A status published while later pages were read is inserted at the front and shifts
-    // the pages: entries can repeat, and the new status is only on the first page.
-    if (all.length > STATUS_PAGE) {
-      const top = Math.max(...all.map((status) => status.id));
-      all.push(...(await readStatusPage(1)).filter((status) => status.id > top));
+  };
+  const contextStatuses = async (floor) => {
+    const all = [];
+    let scan = await scanStatuses(floor);
+    all.push(...scan.statuses);
+    // Statuses published while later pages were read are inserted at the front and shift
+    // the pages: entries can repeat, and the new ones are missed. Another scan down to
+    // the newest status already read finds them, until a scan fits on one page.
+    for (let rescans = 0; scan.pages > 1 && rescans < MAX_CONFLICT_ROUNDS; rescans++) {
+      scan = await scanStatuses(Math.max(floor, ...all.map((status) => status.id)));
+      all.push(...scan.statuses);
     }
     const seen = new Set();
     return all.filter(
@@ -405,10 +412,13 @@ async function updateReviewStatus({
     status.description !== CHECKING && !WAIT_MARKER.test(status.description ?? '');
   const isOtherDecision = (status) => !ownStatuses.has(status.id) && isDecision(status);
   // Another run started since `since`: it evaluates newer data than this round.
-  const otherStartedSince = async (since) =>
-    (await contextStatuses(since)).some(
-      (status) => !ownStatuses.has(status.id) && status.description === CHECKING,
-    );
+  // A start status followed by a decision of another run counts as finished; that
+  // decision is compared on its own.
+  const otherStartedSince = async (since) => {
+    const statuses = (await contextStatuses(since)).filter((status) => !ownStatuses.has(status.id));
+    const decided = newest(statuses.filter(isDecision))?.id ?? since;
+    return statuses.some((status) => status.description === CHECKING && status.id > decided);
+  };
   // Decisions of other runs this run disagreed with. A failure of this run must not
   // leave such a success in place. They are kept by content: another run can publish
   // the same decision again.
@@ -593,11 +603,18 @@ async function updateReviewStatus({
         } else {
           // Every later wait round, too: a success another run published meanwhile must
           // not stay in place until the wait expires.
-          const other = await otherDecisionSince(waitFloor ?? since, decision);
+          const floor = waitFloor ?? since;
+          const other = await otherDecisionSince(floor, decision);
           waitFloor = comparedUpTo;
           if (other) {
             checking = true;
             if (await nextRound()) continue;
+            return;
+          }
+          // A newer run evaluates with fresher data and waits with the same timer, so
+          // this one stops: overlapping runs do not all poll until the wait expires.
+          if (await otherStartedSince(floor)) {
+            core.info('A newer run of the gate waits for the review.');
             return;
           }
         }
