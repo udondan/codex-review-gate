@@ -687,6 +687,10 @@ describe('overlapping runs', () => {
       .mockResolvedValueOnce({ data: [] })
       .mockRejectedValue(new Error('down'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
+    // The evaluation failed, and the third status read, the one of the failure path,
+    // could not check for a newer decision.
+    expect(fixture.api.comments).toHaveBeenCalled();
+    expect(fixture.api.statuses).toHaveBeenCalledTimes(3);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
     );
