@@ -492,11 +492,16 @@ async function updateReviewStatus({
   // A success this run disagrees with must not stay in place while it evaluates again,
   // which can wait for a review.
   // Only its own success or one it disputed: a newer success of another run that this
-  // run has not compared yet stays, and the next round compares it.
+  // run has not compared yet stays, and the next evaluation compares it (`unexamined`).
+  // Later rounds compare only statuses after their own start, which it is older than.
+  let unexamined = null;
   const withdrawSuccess = async () => {
     const latest = await latestSinceBaseline();
-    if (latest?.state !== 'success' || !(isOwn(latest) || disputed.has(decisionKey(latest))))
+    if (latest?.state !== 'success') return true;
+    if (!(isOwn(latest) || disputed.has(decisionKey(latest)))) {
+      unexamined = latest;
       return true;
+    }
     return Boolean(await publish({ state: 'pending', description: RECHECKING }));
   };
   // When this run cannot finish, a decision another run published since this run
@@ -611,17 +616,18 @@ async function updateReviewStatus({
           checking = true;
         }
         evaluated = decision = await evaluate();
-        // The decision kept in place instead of the start status is older than this
-        // round's comparisons. A success this evaluation disagrees with is withdrawn
-        // before the run publishes or waits.
-        if (
-          preserved &&
-          (preserved.state !== decision.state || preserved.description !== decision.description)
-        ) {
-          disputed.add(decisionKey(preserved));
-          if (!(await withdrawSuccess())) return;
-        }
-        preserved = null;
+        // The decision kept in place instead of the start status, and a success a
+        // withdrawal left in place, are older than this round's comparisons. One this
+        // evaluation disagrees with is disputed, and a success is withdrawn before the
+        // run publishes or waits.
+        const earlier = [preserved, unexamined].filter(Boolean);
+        preserved = unexamined = null;
+        const differs = earlier.filter(
+          (status) =>
+            status.state !== decision.state || status.description !== decision.description,
+        );
+        for (const status of differs) disputed.add(decisionKey(status));
+        if (differs.length && !(await withdrawSuccess())) return;
       }
       if (decision.changed && requester && requestReview && !decision.requested) {
         // Only the runs of a few events ask (see runGate), so overlapping runs rarely both

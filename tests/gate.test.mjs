@@ -1738,6 +1738,50 @@ describe('optional review timeout', () => {
     expect(fixture.elapsed()).toBe(660_000);
   });
 
+  it('compares a success published while it withdraws before the timer is read', async () => {
+    const statusHistory = [marker({ id: 900 })];
+    const fixture = timeoutSetup({ statusHistory });
+    const nextId = () => Math.max(...statusHistory.map((s) => s.id)) + 1;
+    let pendingId;
+    fixture.api.comments.mockImplementationOnce(async () => {
+      // Another run decides differently while this one evaluates: the check before the
+      // existing timer is read finds the conflict.
+      pendingId = nextId();
+      statusHistory.push({
+        ...otherSuccess,
+        id: pendingId,
+        state: 'pending',
+        description: 'Codex review requested by another run.',
+      });
+      return [];
+    });
+    const statuses = fixture.api.statuses.getMockImplementation();
+    let published = false;
+    fixture.api.statuses.mockImplementation(async (options) => {
+      const result = await statuses(options);
+      // Right after the conflict check read that decision, yet another run succeeds.
+      if (!published && result.data.some((status) => status.id === pendingId)) {
+        published = true;
+        statusHistory.push({ ...otherSuccess, id: nextId() });
+      }
+      return result;
+    });
+    await fixture.run();
+    const states = gateStates(fixture);
+    expect(states).toContainEqual(['pending', RECHECKING_TEXT]);
+    // Withdrawn before the run first sleeps, not when the wait expires.
+    const withdrawn = fixture.api.status.mock.calls.findIndex(
+      ([status]) => status.description === RECHECKING_TEXT,
+    );
+    expect(fixture.api.status.mock.invocationCallOrder[withdrawn]).toBeLessThan(
+      fixture.sleep.mock.invocationCallOrder[0],
+    );
+    expect(states.at(-1)).toEqual([
+      'success',
+      'Review wait expired after 12 min; no verified Codex review.',
+    ]);
+  });
+
   it('keeps waiting when another run withdraws a success', async () => {
     const statusHistory = [];
     const fixture = timeoutSetup({ statusHistory });
