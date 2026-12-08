@@ -462,21 +462,27 @@ async function updateReviewStatus({
   // decision is compared on its own. `read` is a read of the statuses down to `since`
   // or older, which saves a request. A run of an earlier version counts, too, unless
   // `currentOnly`: it publishes without comparing, so a success waits until it did.
-  // Returns those start statuses, newest first.
-  const startsSince = async (since, read, currentOnly = false) => {
+  // `earlier` are start statuses an earlier read found, which stay candidates until a
+  // later status ends them. Returns those start statuses, newest first.
+  const startsSince = async (since, read, currentOnly = false, earlier = []) => {
     const statuses = (read ?? (await contextStatuses(since))).filter(
       (status) => status.id > since && !isOwn(status),
     );
-    // For a handoff, a withdrawal ends a start, too: a run that published it never
-    // publishes a start again, and if it is cancelled, no run would wait for the review.
-    const ends = (status) =>
-      isDecision(status) || (currentOnly && status.description === RECHECKING);
-    const decided = newest(statuses.filter(ends))?.id ?? since;
-    return statuses
-      .filter(
-        (status) =>
-          (currentOnly ? status.description === CHECKING : isStart(status)) && status.id > decided,
-      )
+    // For a handoff, a withdrawal of the same workflow run ends its start, too: that
+    // run never publishes a start again, and if it is cancelled, no run would wait for
+    // the review. A withdrawal of another run does not.
+    const ends = (status, start) =>
+      status.id > start.id &&
+      (isDecision(status) ||
+        (currentOnly &&
+          status.description === RECHECKING &&
+          status.target_url === start.target_url));
+    const starts = new Map(earlier.map((start) => [start.id, start]));
+    for (const status of statuses)
+      if (currentOnly ? status.description === CHECKING : isStart(status))
+        starts.set(status.id, status);
+    return [...starts.values()]
+      .filter((start) => !statuses.some((status) => ends(status, start)))
       .sort((a, b) => b.id - a.id);
   };
   const otherStartedSince = async (since, read) => (await startsSince(since, read)).length > 0;
@@ -508,9 +514,14 @@ async function updateReviewStatus({
   // an earlier version does not wait for the review, so this run never hands off to it.
   // Nor to a run that has finished, or whose state this run cannot read: a cancelled
   // run would leave the check pending.
+  // Start statuses of newer runs that a handoff check found but did not hand off to,
+  // such as a queued run: the later wait rounds read only newer statuses, so they are
+  // checked again from here until a later status ends them.
+  let handOffCandidates = [];
   const handOff = async (since, read) => {
     if (ownStart === undefined) return false;
-    for (const start of await startsSince(Math.max(since, ownStart), read, true)) {
+    handOffCandidates = await startsSince(Math.max(since, ownStart), read, true, handOffCandidates);
+    for (const start of handOffCandidates) {
       if (await isInProgress(start)) {
         core.info('A newer run of the gate waits for the review.');
         return true;

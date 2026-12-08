@@ -2135,6 +2135,63 @@ describe('optional review timeout', () => {
     ]);
   });
 
+  it('hands off to a newer run that was queued at the previous check', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    fixture.api.workflowRun
+      .mockResolvedValueOnce({ data: { status: 'queued' } })
+      .mockResolvedValue({ data: { status: 'in_progress' } });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: CHECKING_TEXT,
+        target_url: OTHER_RUN_URL,
+      });
+      return sleep(ms);
+    });
+    await fixture.run();
+    // Queued at the check after the first sleep, in progress at the next one.
+    expect(fixture.sleep).toHaveBeenCalledTimes(2);
+    expect(fixture.api.workflowRun).toHaveBeenCalledTimes(2);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+    ]);
+  });
+
+  it('hands off to a newer run when a third run withdraws a success', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      // A newer run starts, then a third run withdraws a success.
+      for (const [description, target_url] of [
+        [CHECKING_TEXT, OTHER_RUN_URL],
+        [RECHECKING_TEXT, 'https://github.com/example/game/actions/runs/789'],
+      ])
+        statusHistory.push({
+          ...otherSuccess,
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+          state: 'pending',
+          description,
+          target_url,
+        });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(fixture.sleep).toHaveBeenCalledTimes(1);
+    expect(fixture.api.workflowRun).toHaveBeenCalledWith(
+      expect.objectContaining({ run_id: '456' }),
+    );
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+    ]);
+  });
+
   it('does not hand off to a run of an earlier gate version', async () => {
     const statusHistory = [];
     const fixture = timeoutSetup({ statusHistory });
@@ -2387,7 +2444,16 @@ describe('optional review timeout', () => {
       return statuses(options);
     });
     await expect(fixture.run()).rejects.toThrow('down');
-    expect(gateStates(fixture).at(-1)).toEqual(['success', expired]);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['success', expired],
+    ]);
+    // The other run's success is still the newest status.
+    const latest = statusHistory.reduce((a, b) => (b.id > a.id ? b : a));
+    expect(latest).toMatchObject({
+      state: otherSuccess.state,
+      description: otherSuccess.description,
+    });
   });
 
   it('keeps waiting when another run withdraws a success', async () => {
