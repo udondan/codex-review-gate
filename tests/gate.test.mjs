@@ -888,6 +888,87 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('withdraws the same skip success of another run once the label is gone', async () => {
+    const statusHistory = [];
+    const skipped = 'Codex review skipped by label skip-codex.';
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    fixture.api.pull.mockResolvedValue({ data: labelled });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.state === 'success') {
+        // Another run publishes the same skip success, then the label is removed.
+        statusHistory.push(
+          otherRun({ id: Math.max(...statusHistory.map((s) => s.id)) + 1, description: skipped }),
+        );
+        fixture.api.pull.mockResolvedValue({ data: PULL });
+      }
+      return response;
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['success', skipped],
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('evaluates again when another run starts while it publishes a success', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    let started = false;
+    fixture.api.status.mockImplementation(async (status) => {
+      // Right before the write, after the check that precedes it.
+      if (status.state === 'success' && !started) {
+        started = true;
+        statusHistory.push(
+          otherRun({
+            id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+            state: 'pending',
+            description: CHECKING,
+          }),
+        );
+      }
+      return publish(status);
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('finds a decision published while it reads later status pages', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    const read = fixture.api.statuses.getMockImplementation();
+    fixture.api.comments.mockImplementationOnce(async () => {
+      const top = Math.max(...statusHistory.map((s) => s.id));
+      for (let i = 1; i <= 150; i++)
+        statusHistory.push({ id: top + i, sha: HEAD, context: 'ci', state: 'success' });
+      let inserted = false;
+      fixture.api.statuses.mockImplementation(async (options) => {
+        if (options.page === 2 && !inserted) {
+          inserted = true;
+          statusHistory.push(otherRun({ id: top + 151 }));
+        }
+        return read(options);
+      });
+      return [];
+    });
+    await fixture.run();
+    // Found before publishing: this run's pending decision never replaces it.
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
   it('does not take the timer marker of another PR for a decision', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });

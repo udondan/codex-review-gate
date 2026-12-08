@@ -364,19 +364,37 @@ async function updateReviewStatus({
       .data[0]?.id ?? 0;
   // The statuses of this context newer than `floor`. Reading stops at the first page
   // that reaches `floor`, so a long status history costs few requests.
-  const contextStatuses = async (floor) => {
-    const found = [];
-    for (let page = 1; ; page++) {
-      const { data } = await github.rest.repos.listCommitStatusesForRef({
+  const readStatusPage = async (page) =>
+    (
+      await github.rest.repos.listCommitStatusesForRef({
         owner,
         repo,
         ref: headSha,
         per_page: STATUS_PAGE,
         page,
-      });
-      found.push(...data.filter((status) => status.context === statusContext && status.id > floor));
-      if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor)) return found;
+      })
+    ).data;
+  const contextStatuses = async (floor) => {
+    const all = [];
+    for (let page = 1; ; page++) {
+      const data = await readStatusPage(page);
+      all.push(...data);
+      if (data.length < STATUS_PAGE || data.some((status) => status.id <= floor)) break;
     }
+    // A status published while later pages were read is inserted at the front and shifts
+    // the pages: entries can repeat, and the new status is only on the first page.
+    if (all.length > STATUS_PAGE) {
+      const top = Math.max(...all.map((status) => status.id));
+      all.push(...(await readStatusPage(1)).filter((status) => status.id > top));
+    }
+    const seen = new Set();
+    return all.filter(
+      (status) =>
+        status.context === statusContext &&
+        status.id > floor &&
+        !seen.has(status.id) &&
+        seen.add(status.id),
+    );
   };
   const newest = (statuses) => statuses.reduce((a, b) => (a === null || b.id > a.id ? b : a), null);
   // The check's latest status if it is newer than the start of this run. Every status
@@ -621,11 +639,20 @@ async function updateReviewStatus({
         if (holds === null) return;
         if (!holds) {
           checking = true;
+          // This run now disagrees with that skip success, also when another run
+          // published it.
+          disputed.add(decisionKey(decision));
           if (!(await withdrawSuccess())) return;
           continue;
         }
       }
-      if (!(await otherDecisionSince(since, decision))) return;
+      // A run that started during the write may stop before it decides, so a success
+      // must not hide its start status either.
+      if (
+        !(await otherDecisionSince(since, decision)) &&
+        !(decision.state === 'success' && (await otherStartedSince(since)))
+      )
+        return;
       checking = true;
       if (!(await nextRound())) return;
     }
