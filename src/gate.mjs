@@ -448,6 +448,9 @@ async function updateReviewStatus({
   // The newest status when this run started. Decisions of other runs after it are at
   // least as fresh as anything this run reads.
   let baseline;
+  // This run's latest evaluated decision. When it blocks merging, a failure of this run
+  // does not keep a success of another run either.
+  let evaluated;
   try {
     let checking = false;
     let startedAt;
@@ -489,14 +492,14 @@ async function updateReviewStatus({
           if (!other && !(await publish({ state: 'pending', description: CHECKING }))) return;
           checking = true;
         }
-        decision = await evaluate();
+        evaluated = decision = await evaluate();
       }
       if (decision.changed && requester && requestReview && !decision.requested) {
         // Only the runs of a few events ask (see runGate), so overlapping runs rarely both
         // ask. Evaluate once more right before asking: the review may have completed, or
         // someone may have asked meanwhile. GitHub cannot create a comment only if none
         // exists, so two runs that both pass this check still both ask.
-        decision = await evaluate();
+        evaluated = decision = await evaluate();
         if (decision.changed && !decision.requested) {
           const fresh = await getPull();
           if (!isCurrentPull(fresh)) return;
@@ -518,16 +521,30 @@ async function updateReviewStatus({
         }
       }
       if (reviewTimeoutMinutes > 0 && decision.reason === 'WAITING_FOR_REVIEW') {
-        startedAt ??= await waitStartedAt({
-          github,
-          context,
-          number,
-          headSha,
-          statusContext,
-          publish,
-          now,
-        });
-        if (startedAt === null) return;
+        if (startedAt === undefined) {
+          // The timer marker can become the latest status, so it must not hide a
+          // different decision of another run: checked before and after it, too.
+          if (await otherDecisionSince(since, decision)) {
+            checking = true;
+            if (await nextRound()) continue;
+            return;
+          }
+          startedAt = await waitStartedAt({
+            github,
+            context,
+            number,
+            headSha,
+            statusContext,
+            publish,
+            now,
+          });
+          if (startedAt === null) return;
+          if (await otherDecisionSince(since, decision)) {
+            checking = true;
+            if (await nextRound()) continue;
+            return;
+          }
+        }
         const remaining = startedAt + reviewTimeoutMinutes * 60_000 - now();
         if (remaining > 0) {
           await sleep(Math.min(30_000, remaining));
@@ -579,7 +596,9 @@ async function updateReviewStatus({
     // If the statuses cannot be read, the error is published.
     const yielded =
       baseline !== undefined &&
-      (await yieldOrPublish(unable).then(
+      (await yieldOrPublish(unable, {
+        keepSuccess: !evaluated || evaluated.state === 'success',
+      }).then(
         () => true,
         () => false,
       ));
