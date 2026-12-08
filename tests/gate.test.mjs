@@ -1645,6 +1645,17 @@ describe('standalone branch configuration', () => {
     expect(await fixture.decision()).toMatchObject({ state: 'pending' });
   });
 
+  it('does not block a PR whose head commit an open PR for another target branch uses', async () => {
+    const fixture = setup({
+      protectedBranches: ['dev', 'develop'],
+      openPulls: [{ ...PULL, number: 4, base: { ref: 'develop' } }],
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'Codex review (dev)', state: 'success' }),
+    );
+  });
+
   it('refreshes the original PR on a custom branch after its duplicate closes', async () => {
     const original = { ...PULL, number: 3, base: { ref: 'develop' } };
     const duplicate = { ...original, number: 4, state: 'closed' };

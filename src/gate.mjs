@@ -50,13 +50,15 @@ export async function reviewDecision({
   baseRef,
   acceptRebasedReviews = false,
 }) {
+  // Only a PR for the same target branch shares the status: each target branch has
+  // its own context.
   const duplicate = await duplicateDecision({
     github,
     owner,
     repo,
     number,
     headSha,
-    protectedBranches,
+    protectedBranches: baseRef === undefined ? protectedBranches : [baseRef],
   });
   if (duplicate) return duplicate;
   const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
