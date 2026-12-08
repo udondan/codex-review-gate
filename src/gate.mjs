@@ -459,9 +459,12 @@ async function updateReviewStatus({
   const isOtherDecision = (status) => !isOwn(status) && isDecision(status);
   // Another run started since `since`: it evaluates newer data than this round.
   // A start status followed by a decision of another run counts as finished; that
-  // decision is compared on its own.
-  const otherStartedSince = async (since) => {
-    const statuses = (await contextStatuses(since)).filter((status) => !isOwn(status));
+  // decision is compared on its own. `read` is a read of the statuses down to `since`
+  // or older, which saves a request.
+  const otherStartedSince = async (since, read) => {
+    const statuses = (read ?? (await contextStatuses(since))).filter(
+      (status) => status.id > since && !isOwn(status),
+    );
     const decided = newest(statuses.filter(isDecision))?.id ?? since;
     return statuses.some((status) => status.description === CHECKING && status.id > decided);
   };
@@ -471,8 +474,8 @@ async function updateReviewStatus({
   // run stops when one started since `since`: overlapping runs do not all poll until
   // the wait expires. Only a start after this run's own counts, so two runs never hand
   // off to each other. A run without a start status of its own keeps waiting.
-  const handOff = async (since) => {
-    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart))))
+  const handOff = async (since, read) => {
+    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart), read)))
       return false;
     core.info('A newer run of the gate waits for the review.');
     return true;
@@ -486,8 +489,8 @@ async function updateReviewStatus({
   let comparedUpTo = 0;
   // The newest decision of another run published after `since`, if it differs from
   // `decision`. Older decisions of that interval are superseded by it.
-  const otherDecisionSince = async (since, decision) => {
-    const statuses = await contextStatuses(since);
+  const otherDecisionSince = async (since, decision, read) => {
+    const statuses = read ?? (await contextStatuses(since));
     comparedUpTo = newest(statuses)?.id ?? since;
     const other = newest(statuses.filter(isOtherDecision));
     if (!other || (other.state === decision?.state && other.description === decision?.description))
@@ -608,7 +611,8 @@ async function updateReviewStatus({
     };
     for (;;) {
       // The baseline comes first: a decision another run publishes after the PR snapshot
-      // below must count as newer than this round.
+      // below must count as newer than this round. So must a start: that run may read
+      // the PR after this round does, and nothing tells when it did.
       const since = await newestStatusId();
       baseline ??= since;
       // Decisions published after the last comparison of the previous round, while the
@@ -616,9 +620,6 @@ async function updateReviewStatus({
       const compareFrom = checking ? Math.min(since, comparedUpTo || since) : since;
       const latest = await getPull();
       if (!isCurrentPull(latest)) return;
-      // A run whose start status is older than this point took its PR snapshot before
-      // this round did: only later starts can have newer data.
-      const snapshot = await newestStatusId();
       let decision = skipping() ? skipDecision(latest) : null;
       // PRs that share the status must not pass by the skip of one of them. The
       // evaluation then reports the duplicate.
@@ -638,7 +639,7 @@ async function updateReviewStatus({
           }
           // A run that kept another decision in place has no start status. Other runs
           // never hand off to it, so it hands off to any run that starts after this round.
-          ownStart ??= snapshot;
+          ownStart ??= since;
           preserved = other;
           checking = true;
         }
@@ -703,7 +704,10 @@ async function updateReviewStatus({
             now,
           });
           if (startedAt === null) return;
-          const other = await otherDecisionSince(compareFrom, decision);
+          // One read for both checks: a wait polls for a long time, and every request
+          // counts against the token's rate limit.
+          const read = await contextStatuses(compareFrom);
+          const other = await otherDecisionSince(compareFrom, decision, read);
           // Set before a retry, too: the later wait rounds compare from it.
           waitFloor = comparedUpTo;
           if (other) {
@@ -712,19 +716,20 @@ async function updateReviewStatus({
             return;
           }
           // A run that started up to here is older than the floor of the later rounds.
-          if (await handOff(snapshot)) return;
+          if (await handOff(since, read)) return;
         } else {
           // Every later wait round, too: a success another run published meanwhile must
           // not stay in place until the wait expires.
           const floor = waitFloor ?? compareFrom;
-          const other = await otherDecisionSince(floor, decision);
+          const read = await contextStatuses(floor);
+          const other = await otherDecisionSince(floor, decision, read);
           waitFloor = comparedUpTo;
           if (other) {
             checking = true;
             if (await nextRound()) continue;
             return;
           }
-          if (await handOff(floor)) return;
+          if (await handOff(floor, read)) return;
         }
         const remaining = startedAt + reviewTimeoutMinutes * 60_000 - now();
         if (remaining > 0) {
@@ -763,7 +768,7 @@ async function updateReviewStatus({
       // success also waits for a run that started since this round: its data is newer,
       // and until it decides, its start status must not be replaced by a stale success.
       const before = await otherDecisionSince(compareFrom, decision);
-      if (before || (decision.state === 'success' && (await otherStartedSince(snapshot)))) {
+      if (before || (decision.state === 'success' && (await otherStartedSince(since)))) {
         checking = true;
         if (await nextRound(!before)) continue;
         return;
@@ -787,7 +792,7 @@ async function updateReviewStatus({
       // A run that started during the write may stop before it decides, so a success
       // must not hide its start status either.
       const after = await otherDecisionSince(compareFrom, decision);
-      if (!after && !(decision.state === 'success' && (await otherStartedSince(snapshot)))) return;
+      if (!after && !(decision.state === 'success' && (await otherStartedSince(since)))) return;
       checking = true;
       if (!(await nextRound(!after))) return;
     }
@@ -867,6 +872,16 @@ export default async function runGate({
     context.payload.pull_request !== undefined &&
     (['closed', 'synchronize'].includes(context.payload.action) ||
       (context.payload.action === 'edited' && context.payload.changes?.base !== undefined));
+  // The head and target branch the event PR had before the event: only a PR with both
+  // shared its status.
+  const formerHead =
+    context.payload.action === 'synchronize'
+      ? context.payload.before
+      : context.payload.pull_request?.head?.sha;
+  const formerBase =
+    context.payload.action === 'edited'
+      ? context.payload.changes?.base?.ref?.from
+      : context.payload.pull_request?.base?.ref;
   const requestingRefreshes = new Set();
   const affectedHeads = [context.payload.before, context.payload.pull_request?.head?.sha].filter(
     Boolean,
@@ -883,7 +898,14 @@ export default async function runGate({
       numbers.add(pull.number);
       // Whoever opens a PR with the same head can close it again. Only the refreshed
       // PR's own author makes its run ask for a review with the configured token.
-      if (endsDuplicate && sender !== undefined && pull.user?.login === sender)
+      if (
+        endsDuplicate &&
+        pull.number !== context.payload.pull_request.number &&
+        pull.head.sha === formerHead &&
+        pull.base.ref === formerBase &&
+        sender !== undefined &&
+        pull.user?.login === sender
+      )
         requestingRefreshes.add(pull.number);
     }
   }

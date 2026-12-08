@@ -687,13 +687,12 @@ describe('overlapping runs', () => {
     fixture.api.statuses
       .mockResolvedValueOnce({ data: [] })
       .mockResolvedValueOnce({ data: [] })
-      .mockResolvedValueOnce({ data: [] })
       .mockRejectedValue(new Error('down'));
     await expect(fixture.run()).rejects.toThrow('API unavailable');
     // The evaluation failed, and the status reads of the failure path and of its retry
     // could not check for a newer decision.
     expect(fixture.api.comments).toHaveBeenCalled();
-    expect(fixture.api.statuses).toHaveBeenCalledTimes(5);
+    expect(fixture.api.statuses).toHaveBeenCalledTimes(4);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
     );
@@ -1218,13 +1217,13 @@ describe('overlapping runs', () => {
     expect(states(fixture).at(-1)).toEqual(['success', REVIEWED]);
   });
 
-  it('does not wait for runs that started before its PR snapshot', async () => {
+  it('evaluates again when a run starts while it reads the PR', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [SUMMARY] });
     const pull = fixture.api.pull.getMockImplementation();
     let reads = 0;
     fixture.api.pull.mockImplementation(async (...args) => {
-      // A run starts after this run's baseline, before its PR snapshot.
+      // A run starts while this round reads the PR: it may have read the PR later.
       if (++reads === 2)
         statusHistory.push(
           otherRun({
@@ -1236,12 +1235,9 @@ describe('overlapping runs', () => {
       return pull(...args);
     });
     await fixture.run();
-    // Its snapshot is newer than that start, so it evaluates once and decides.
-    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
-    expect(states(fixture)).toEqual([
-      ['pending', CHECKING],
-      ['success', REVIEWED],
-    ]);
+    // Its success waits for that run: it evaluates once more first.
+    expect(fixture.api.comments).toHaveBeenCalledTimes(2);
+    expect(states(fixture).at(-1)).toEqual(['success', REVIEWED]);
   });
 
   it('reads the statuses again before it retries a failed error write', async () => {
@@ -1680,6 +1676,11 @@ describe('optional review timeout', () => {
     const fixture = timeoutSetup();
     await fixture.run();
     expect(fixture.elapsed()).toBe(720_000);
+    // Every request counts against the token's rate limit: a wait round reads the
+    // status history twice, its newest id and one read for both checks.
+    expect(fixture.api.statuses.mock.calls.length).toBeLessThanOrEqual(
+      2 * fixture.sleep.mock.calls.length + 10,
+    );
     expect(fixture.api.status.mock.calls.map(([status]) => status.state)).toEqual([
       'pending',
       'pending',
@@ -2670,12 +2671,7 @@ describe('rebased reviews', () => {
     const requester = requesterMock();
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
     await fixture.run();
-    expect(requester.rest.issues.createComment).toHaveBeenCalledWith({
-      owner: 'example',
-      repo: 'game',
-      issue_number: 3,
-      body: `@codex review\n\n${requestMarker(HEAD)}`,
-    });
+    expectRequest(requester);
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({
         state: 'pending',
@@ -2758,6 +2754,31 @@ describe('rebased reviews', () => {
     await fixture.run();
     if (asks) expectRequest(requester);
     else expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('does not request for a PR whose status the closed PR did not share', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    const original = { ...PULL, number: 3, user: { login: 'author' } };
+    // Same head, other target branch: its own status context.
+    const closed = {
+      ...PULL,
+      number: 4,
+      state: 'closed',
+      base: { ref: 'feature' },
+      user: { login: 'author' },
+    };
+    fixture.api.openPulls.mockResolvedValue([original]);
+    fixture.api.pull.mockImplementation(async ({ pull_number }) => ({
+      data: pull_number === 3 ? original : closed,
+    }));
+    fixture.context.payload = {
+      action: 'closed',
+      pull_request: closed,
+      sender: { login: 'author' },
+    };
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
   });
 
   it('does not request for the original PR on other events of a PR with its head', async () => {
