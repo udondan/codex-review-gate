@@ -198,10 +198,15 @@ export async function reviewDecision({
 
 export const requestMarker = (sha) => `<!-- codex-review-gate: review requested for ${sha} -->`;
 
-const CHECKING = 'Checking Codex review of this commit.';
+// The start status of a run. Its text differs from LEGACY_CHECKING, so a run only waits
+// for or hands off to runs that follow the same coordination.
+const CHECKING = 'Checking the Codex review of this commit.';
+// The start status of earlier versions of the gate, which do not compare their decision
+// with other runs. Such a run counts as running, never as a newer run to hand off to.
+const LEGACY_CHECKING = 'Checking Codex review of this commit.';
 // Published when a run withdraws a success and evaluates again. Unlike CHECKING, it
 // does not mark the start of a run.
-const RECHECKING = 'Checking Codex review of this commit again.';
+const RECHECKING = 'Checking the Codex review of this commit again.';
 const waitMarkerDescription = (number) => `Codex review wait started (PR #${number}).`;
 // Timer markers of any PR: PRs with the same head commit and target share the context.
 const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
@@ -275,7 +280,18 @@ async function waitStartedAt({ github, context, number, headSha, statusContext, 
   if (!response) return null; // The PR moved or closed before the clock was recorded.
   if (!isMarker(response.data))
     throw new Error('Review timeouts require statuses created by the GitHub Actions token.');
-  return timestamp(response.data);
+  // Another run can record its clock while this one reads the history, and a status
+  // published during the read can be missed. Every such marker is older than this one,
+  // so a second read finds it, and the earliest marker sets the deadline.
+  const recorded = (
+    await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+      owner,
+      repo,
+      ref: headSha,
+      per_page: 100,
+    })
+  ).filter(isMarker);
+  return Math.min(timestamp(response.data), ...recorded.map(timestamp));
 }
 
 async function updateReviewStatus({
@@ -430,7 +446,9 @@ async function updateReviewStatus({
   const latestSinceBaseline = async () => newest(await contextStatuses(baseline));
   // Every run starts with the CHECKING status and finishes with a decision of its own.
   const isRunning = (status) =>
-    status.description === CHECKING || status.description === RECHECKING;
+    status.description === CHECKING ||
+    status.description === RECHECKING ||
+    status.description === LEGACY_CHECKING;
   const isDecision = (status) => !isRunning(status) && !WAIT_MARKER.test(status.description ?? '');
   const isOtherDecision = (status) => !isOwn(status) && isDecision(status);
   // Another run started since `since`: it evaluates newer data than this round.
@@ -441,11 +459,15 @@ async function updateReviewStatus({
     const decided = newest(statuses.filter(isDecision))?.id ?? since;
     return statuses.some((status) => status.description === CHECKING && status.id > decided);
   };
+  // The id of this run's start status. Runs hand off in the order of their starts.
+  let ownStart;
   // A newer run evaluates with fresher data and waits with the same timer, so a waiting
   // run stops when one started since `since`: overlapping runs do not all poll until
-  // the wait expires.
+  // the wait expires. Only a start after this run's own counts, so two runs never hand
+  // off to each other. A run without a start status of its own keeps waiting.
   const handOff = async (since) => {
-    if (!(await otherStartedSince(since))) return false;
+    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart))))
+      return false;
     core.info('A newer run of the gate waits for the review.');
     return true;
   };
@@ -539,6 +561,8 @@ async function updateReviewStatus({
     // Rounds repeated only because another run started: no run disagreed.
     let startRounds = 0;
     let snapshotRounds = 0;
+    // A decision of another run this run left in place instead of its start status.
+    let preserved = null;
     // Skip conditions that changed while this run checked them. When they keep changing,
     // the run stops skipping and evaluates the review instead.
     let skipChanges = 0;
@@ -578,10 +602,26 @@ async function updateReviewStatus({
           const other = await otherDecisionSince(baseline);
           // Bounded: runs that keep publishing must not keep this one from finishing.
           if (other && other.id > since && ++snapshotRounds <= MAX_CONFLICT_ROUNDS) continue;
-          if (!other && !(await publish({ state: 'pending', description: CHECKING }))) return;
+          if (!other) {
+            const started = await publish({ state: 'pending', description: CHECKING });
+            if (!started) return;
+            ownStart = started.data?.id;
+          }
+          preserved = other;
           checking = true;
         }
         evaluated = decision = await evaluate();
+        // The decision kept in place instead of the start status is older than this
+        // round's comparisons. A success this evaluation disagrees with is withdrawn
+        // before the run publishes or waits.
+        if (
+          preserved &&
+          (preserved.state !== decision.state || preserved.description !== decision.description)
+        ) {
+          disputed.add(decisionKey(preserved));
+          if (!(await withdrawSuccess())) return;
+        }
+        preserved = null;
       }
       if (decision.changed && requester && requestReview && !decision.requested) {
         // Only the runs of a few events ask (see runGate), so overlapping runs rarely both

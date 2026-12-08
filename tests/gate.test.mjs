@@ -474,8 +474,8 @@ describe('overlapping runs', () => {
   const states = (fixture) =>
     fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
   const WAITING = 'Waiting for Codex to review this commit.';
-  const CHECKING = 'Checking Codex review of this commit.';
-  const RECHECKING = 'Checking Codex review of this commit again.';
+  const CHECKING = 'Checking the Codex review of this commit.';
+  const RECHECKING = 'Checking the Codex review of this commit again.';
   // The run read the statuses again after publishing this decision, to compare it with
   // the decisions of other runs. A run that does not compare never does.
   const comparedAfter = (fixture, description) => {
@@ -1516,8 +1516,8 @@ describe('optional review timeout', () => {
   };
   const gateStates = (fixture) =>
     fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
-  const CHECKING_TEXT = 'Checking Codex review of this commit.';
-  const RECHECKING_TEXT = 'Checking Codex review of this commit again.';
+  const CHECKING_TEXT = 'Checking the Codex review of this commit.';
+  const RECHECKING_TEXT = 'Checking the Codex review of this commit again.';
 
   it('does not start the clock over a decision another run just published', async () => {
     const statusHistory = [];
@@ -1649,6 +1649,93 @@ describe('optional review timeout', () => {
       ['pending', CHECKING_TEXT],
       ['pending', 'Codex review wait started (PR #3).'],
     ]);
+  });
+
+  it('does not hand off to a run that started before it', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementationOnce(async (status) => {
+      // The other run starts after this run's baseline, but before this run's own start.
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: CHECKING_TEXT,
+      });
+      return publish(status);
+    });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(720_000);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
+    ]);
+  });
+
+  it('does not hand off to a run of an earlier gate version', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      // Earlier versions publish this start status and do not compare their decision.
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: 'Checking Codex review of this commit.',
+      });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(720_000);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
+    ]);
+  });
+
+  it('withdraws a success it kept in place of its start status before it waits', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    let reads = 0;
+    const pull = fixture.api.pull.getMockImplementation();
+    fixture.api.pull.mockImplementation(async (...args) => {
+      // Published while the run takes its snapshot: the next round keeps it in place.
+      if (++reads === 2)
+        statusHistory.push({
+          ...otherSuccess,
+          id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1,
+        });
+      return pull(...args);
+    });
+    await fixture.run();
+    expect(gateStates(fixture)).toEqual([
+      ['pending', RECHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
+    ]);
+  });
+
+  it('keeps the earliest clock when another run records one while it reads', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.description === 'Codex review wait started (PR #3).')
+        // Another run's clock, recorded a minute earlier while this run read the history.
+        statusHistory.push(
+          marker({
+            id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+            created_at: new Date(START - 60_000).toISOString(),
+          }),
+        );
+      return publish(status);
+    });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(660_000);
   });
 
   it('keeps waiting when another run withdraws a success', async () => {
