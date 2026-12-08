@@ -1890,6 +1890,29 @@ describe('optional review timeout', () => {
     ]);
   });
 
+  it('does not hand off to a run that withdrew a success after its start', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      // A newer run starts, withdraws a success and is cancelled before it decides.
+      for (const description of [CHECKING_TEXT, RECHECKING_TEXT])
+        statusHistory.push({
+          ...otherSuccess,
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+          state: 'pending',
+          description,
+        });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(720_000);
+    expect(gateStates(fixture).at(-1)).toEqual([
+      'success',
+      'Review wait expired after 12 min; no verified Codex review.',
+    ]);
+  });
+
   it('does not hand off to a run of an earlier gate version', async () => {
     const statusHistory = [];
     const fixture = timeoutSetup({ statusHistory });

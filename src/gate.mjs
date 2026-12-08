@@ -466,7 +466,11 @@ async function updateReviewStatus({
     const statuses = (read ?? (await contextStatuses(since))).filter(
       (status) => status.id > since && !isOwn(status),
     );
-    const decided = newest(statuses.filter(isDecision))?.id ?? since;
+    // For a handoff, a withdrawal ends a start, too: a run that published it never
+    // publishes a start again, and if it is cancelled, no run would wait for the review.
+    const ends = (status) =>
+      isDecision(status) || (currentOnly && status.description === RECHECKING);
+    const decided = newest(statuses.filter(ends))?.id ?? since;
     return statuses.some(
       (status) =>
         (currentOnly ? status.description === CHECKING : isStart(status)) && status.id > decided,
