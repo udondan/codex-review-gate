@@ -1395,6 +1395,34 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('fails closed when another run withdraws a success while it restores one', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const nextId = () => Math.max(999, ...statusHistory.map((s) => s.id)) + 1;
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.description === CHECKING) statusHistory.push(otherRun({ id: nextId() }));
+      const response = await publish(status);
+      // Another run withdraws a success right after the restore.
+      if (status.state === 'success')
+        statusHistory.push(
+          otherRun({
+            id: nextId(),
+            state: 'pending',
+            description: 'Checking the Codex review of this commit again.',
+          }),
+        );
+      return response;
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
   it('fails closed when it cannot check a restored success', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });
@@ -2192,25 +2220,31 @@ describe('optional review timeout', () => {
     });
     const statuses = fixture.api.statuses.getMockImplementation();
     let published = false;
+    let injectedAt;
     fixture.api.statuses.mockImplementation(async (options) => {
       const result = await statuses(options);
       // Right after the conflict check read that decision, yet another run succeeds.
       if (!published && result.data.some((status) => status.id === pendingId)) {
         published = true;
         statusHistory.push({ ...otherSuccess, id: nextId() });
+        injectedAt = fixture.api.statuses.mock.invocationCallOrder.at(-1);
       }
       return result;
     });
     await fixture.run();
     const states = gateStates(fixture);
     expect(states).toContainEqual(['pending', RECHECKING_TEXT]);
-    // Withdrawn before the run first sleeps, not when the wait expires.
-    const withdrawn = fixture.api.status.mock.calls.findIndex(
-      ([status]) => status.description === RECHECKING_TEXT,
-    );
-    expect(fixture.api.status.mock.invocationCallOrder[withdrawn]).toBeLessThan(
-      fixture.sleep.mock.invocationCallOrder[0],
-    );
+    // The success published after the first check is withdrawn before the run first
+    // sleeps, not when the wait expires.
+    const { calls, invocationCallOrder } = fixture.api.status.mock;
+    expect(
+      calls.some(
+        ([status], i) =>
+          status.description === RECHECKING_TEXT &&
+          invocationCallOrder[i] > injectedAt &&
+          invocationCallOrder[i] < fixture.sleep.mock.invocationCallOrder[0],
+      ),
+    ).toBe(true);
     expect(states.at(-1)).toEqual([
       'success',
       'Review wait expired after 12 min; no verified Codex review.',
@@ -2235,25 +2269,30 @@ describe('optional review timeout', () => {
     });
     const statuses = fixture.api.statuses.getMockImplementation();
     let published = false;
+    let injectedAt;
     fixture.api.statuses.mockImplementation(async (options) => {
       // After the withdrawal, right before the next round reads the newest status id,
       // yet another run succeeds.
       if (!published && pendingId && options.per_page === 1) {
         published = true;
         statusHistory.push({ ...otherSuccess, id: nextId() });
+        injectedAt = fixture.api.statuses.mock.invocationCallOrder.at(-1);
       }
       return statuses(options);
     });
     await fixture.run();
     expect(published).toBe(true);
-    // Withdrawn before the run first sleeps, not when the wait expires.
-    const withdrawn = fixture.api.status.mock.calls.findIndex(
-      ([status]) => status.description === RECHECKING_TEXT,
-    );
-    expect(withdrawn).toBeGreaterThanOrEqual(0);
-    expect(fixture.api.status.mock.invocationCallOrder[withdrawn]).toBeLessThan(
-      fixture.sleep.mock.invocationCallOrder[0],
-    );
+    // The success published after the first check is withdrawn before the run first
+    // sleeps, not when the wait expires.
+    const { calls, invocationCallOrder } = fixture.api.status.mock;
+    expect(
+      calls.some(
+        ([status], i) =>
+          status.description === RECHECKING_TEXT &&
+          invocationCallOrder[i] > injectedAt &&
+          invocationCallOrder[i] < fixture.sleep.mock.invocationCallOrder[0],
+      ),
+    ).toBe(true);
     expect(gateStates(fixture).at(-1)).toEqual([
       'success',
       'Review wait expired after 12 min; no verified Codex review.',
