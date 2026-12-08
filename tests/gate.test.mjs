@@ -475,6 +475,7 @@ describe('overlapping runs', () => {
     fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
   const WAITING = 'Waiting for Codex to review this commit.';
   const CHECKING = 'Checking Codex review of this commit.';
+  const RECHECKING = 'Checking Codex review of this commit again.';
   // The run read the statuses again after publishing this decision, to compare it with
   // the decisions of other runs. A run that does not compare never does.
   const comparedAfter = (fixture, description) => {
@@ -499,7 +500,7 @@ describe('overlapping runs', () => {
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       // The other run's success, which this run disagreed with, is withdrawn first.
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['success', REVIEWED],
     ]);
   });
@@ -518,7 +519,7 @@ describe('overlapping runs', () => {
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       ['pending', WAITING],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['success', REVIEWED],
     ]);
   });
@@ -580,7 +581,8 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(fixture.api.comments).toHaveBeenCalledTimes(6);
     expect(states(fixture)).toEqual([
-      ...Array(6).fill(['pending', CHECKING]),
+      ['pending', CHECKING],
+      ...Array(5).fill(['pending', RECHECKING]),
       ['pending', 'Overlapping gate runs disagree. Re-run this workflow.'],
     ]);
   });
@@ -642,7 +644,7 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['success', skipped],
     ]);
   });
@@ -808,7 +810,7 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -842,7 +844,8 @@ describe('overlapping runs', () => {
       return { data: PULL };
     });
     await fixture.run();
-    expect(fixture.api.pull.mock.calls.length).toBeLessThan(20);
+    // Six snapshots (the first and five new ones), then the reads before its write.
+    expect(fixture.api.pull).toHaveBeenCalledTimes(8);
     expect(states(fixture)).toEqual([['success', REVIEWED]]);
   });
 
@@ -887,7 +890,7 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['success', skipped],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -913,7 +916,7 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['success', skipped],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -921,6 +924,8 @@ describe('overlapping runs', () => {
   it('evaluates again when another run starts while it publishes a success', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory });
+    // The review disappears for the second evaluation: a stale result would pass.
+    fixture.api.comments.mockResolvedValueOnce([SUMMARY]).mockResolvedValue([]);
     const publish = fixture.api.status.getMockImplementation();
     let started = false;
     fixture.api.status.mockImplementation(async (status) => {
@@ -938,11 +943,12 @@ describe('overlapping runs', () => {
       return publish(status);
     });
     await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(2);
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
       ['success', REVIEWED],
-      ['pending', CHECKING],
-      ['success', REVIEWED],
+      ['pending', RECHECKING],
+      ['pending', WAITING],
     ]);
   });
 
@@ -976,7 +982,7 @@ describe('overlapping runs', () => {
     await fixture.run();
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -1022,7 +1028,7 @@ describe('overlapping runs', () => {
     // Found before publishing: this run's pending decision never replaces it.
     expect(states(fixture)).toEqual([
       ['pending', CHECKING],
-      ['pending', CHECKING],
+      ['pending', RECHECKING],
       ['pending', WAITING],
     ]);
   });
@@ -1112,6 +1118,133 @@ describe('overlapping runs', () => {
       ['pending', CHECKING],
       ['pending', WAITING],
     ]);
+  });
+
+  it('does not keep its own success when the response to its write is lost', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      // GitHub stores the status, but the response does not arrive.
+      const response = await publish(status);
+      if (status.state === 'success') throw new Error('connection reset');
+      return response;
+    });
+    await expect(fixture.run()).rejects.toThrow('connection reset');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
+  it('keeps the start status of another run when it fails', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(
+        otherRun({
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+          state: 'pending',
+          description: CHECKING,
+        }),
+      );
+      throw new Error('API unavailable');
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([['pending', CHECKING]]);
+  });
+
+  it('does not count rounds for runs that only started as disagreement', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    let call = 0;
+    fixture.api.comments.mockImplementation(async () => {
+      call++;
+      const id = Math.max(...statusHistory.map((s) => s.id)) + 1;
+      // Three rounds with a different decision of another run, then three with runs
+      // that only started.
+      if (call <= 3) statusHistory.push(otherRun({ id, state: 'pending', description: WAITING }));
+      else if (call <= 6)
+        statusHistory.push(otherRun({ id, state: 'pending', description: CHECKING }));
+      return [SUMMARY];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(7);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('evaluates the review when the skip conditions keep changing', async () => {
+    const statusHistory = [];
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    let reads = 0;
+    // The label is added and removed again between every two reads. The first read is
+    // the run's own, before its loop: each snapshot then sees the label and each check
+    // right before publishing does not.
+    fixture.api.pull.mockImplementation(async () => ({ data: reads++ % 2 ? labelled : PULL }));
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('skips a PR whose head commit an open PR for another target uses', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex'],
+      pull: { ...PULL, labels: [{ name: 'skip-codex' }] },
+      openPulls: [{ number: 4, head: { sha: HEAD }, base: { ref: 'main' } }],
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([['success', 'Codex review skipped by label skip-codex.']]);
+  });
+
+  it('publishes an error when the statuses keep shifting while it reads them', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const read = fixture.api.statuses.getMockImplementation();
+    const ci = (id) => ({ id, sha: HEAD, context: 'ci', state: 'success' });
+    const burst = () => {
+      const top = Math.max(...statusHistory.map((s) => s.id));
+      for (let i = 1; i <= 150; i++) statusHistory.push(ci(top + i));
+    };
+    fixture.api.comments.mockImplementationOnce(async () => {
+      burst();
+      // Every read of a second page meets another burst.
+      fixture.api.statuses.mockImplementation(async (options) => {
+        if (options.page === 2) burst();
+        return read(options);
+      });
+      return [SUMMARY];
+    });
+    await expect(fixture.run()).rejects.toThrow('keep changing');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
+  it('withdraws a success another run publishes during the delivery grace period', async () => {
+    const statusHistory = [];
+    const sleep = vi.fn(async () => {});
+    const fixture = setup({ statusHistory, reactions: [], sleep });
+    sleep.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun({ id: Math.max(...statusHistory.map((s) => s.id)) + 1 }));
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', RECHECKING],
+      ['pending', WAITING],
+    ]);
+    // Withdrawn right after the sleep it was published in, not when the retries end.
+    const withdrawn = fixture.api.status.mock.invocationCallOrder[1];
+    expect(withdrawn).toBeLessThan(sleep.mock.invocationCallOrder[1]);
   });
 });
 
@@ -1384,6 +1517,7 @@ describe('optional review timeout', () => {
   const gateStates = (fixture) =>
     fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
   const CHECKING_TEXT = 'Checking Codex review of this commit.';
+  const RECHECKING_TEXT = 'Checking Codex review of this commit again.';
 
   it('does not start the clock over a decision another run just published', async () => {
     const statusHistory = [];
@@ -1396,7 +1530,7 @@ describe('optional review timeout', () => {
     await fixture.run();
     expect(gateStates(fixture)).toEqual([
       ['pending', CHECKING_TEXT],
-      ['pending', CHECKING_TEXT],
+      ['pending', RECHECKING_TEXT],
       ['success', otherSuccess.description],
     ]);
     expect(fixture.sleep).not.toHaveBeenCalled();
@@ -1418,7 +1552,7 @@ describe('optional review timeout', () => {
     expect(gateStates(fixture)).toEqual([
       ['pending', CHECKING_TEXT],
       ['pending', 'Codex review wait started (PR #3).'],
-      ['pending', CHECKING_TEXT],
+      ['pending', RECHECKING_TEXT],
       ['success', otherSuccess.description],
     ]);
     expect(fixture.sleep).not.toHaveBeenCalled();
@@ -1436,7 +1570,7 @@ describe('optional review timeout', () => {
     expect(gateStates(fixture)).toEqual([
       ['pending', CHECKING_TEXT],
       ['pending', 'Codex review wait started (PR #3).'],
-      ['pending', CHECKING_TEXT],
+      ['pending', RECHECKING_TEXT],
       ['success', 'Review wait expired after 12 min; no verified Codex review.'],
     ]);
     // Withdrawn right after the sleep it was published in, not when the wait expired.
@@ -1464,8 +1598,8 @@ describe('optional review timeout', () => {
     expect(gateStates(fixture)).toEqual([
       ['pending', CHECKING_TEXT],
       ['pending', 'Codex review wait started (PR #3).'],
-      ['pending', CHECKING_TEXT],
-      ['pending', CHECKING_TEXT],
+      ['pending', RECHECKING_TEXT],
+      ['pending', RECHECKING_TEXT],
       ['success', 'Review wait expired after 12 min; no verified Codex review.'],
     ]);
     // The second success is withdrawn right after the sleep it was published in.
@@ -1491,6 +1625,52 @@ describe('optional review timeout', () => {
     expect(gateStates(fixture)).toEqual([
       ['pending', CHECKING_TEXT],
       ['pending', 'Codex review wait started (PR #3).'],
+    ]);
+  });
+
+  it('stops waiting when a newer run starts while it starts the clock', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.description === 'Codex review wait started (PR #3).')
+        statusHistory.push({
+          ...otherSuccess,
+          id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+          state: 'pending',
+          description: CHECKING_TEXT,
+        });
+      return response;
+    });
+    await fixture.run();
+    expect(fixture.sleep).not.toHaveBeenCalled();
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+    ]);
+  });
+
+  it('keeps waiting when another run withdraws a success', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      // A run withdrawing a success is no newer run: it may itself stop for this one.
+      statusHistory.push({
+        ...otherSuccess,
+        id: Math.max(...statusHistory.map((s) => s.id)) + 1,
+        state: 'pending',
+        description: RECHECKING_TEXT,
+      });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(fixture.elapsed()).toBe(720_000);
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
     ]);
   });
 
@@ -2128,6 +2308,26 @@ describe('rebased reviews', () => {
     await fixture.run();
     if (asks) expectRequest(requester);
     else expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('does not request for the original PR on other events of a PR with its head', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    const original = { ...PULL, number: 3, user: { login: 'author' } };
+    // Its target is not protected, so it never blocked the original.
+    const other = { ...PULL, number: 4, base: { ref: 'feature' }, user: { login: 'author' } };
+    fixture.api.openPulls.mockResolvedValue([original, other]);
+    fixture.api.pull.mockImplementation(async ({ pull_number }) => ({
+      data: pull_number === 3 ? original : other,
+    }));
+    fixture.context.payload = {
+      action: 'labeled',
+      label: { name: 'docs' },
+      pull_request: other,
+      sender: { login: 'author' },
+    };
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
   });
 
   it('requests from a manual run', async () => {

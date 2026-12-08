@@ -199,6 +199,9 @@ export async function reviewDecision({
 export const requestMarker = (sha) => `<!-- codex-review-gate: review requested for ${sha} -->`;
 
 const CHECKING = 'Checking Codex review of this commit.';
+// Published when a run withdraws a success and evaluates again. Unlike CHECKING, it
+// does not mark the start of a run.
+const RECHECKING = 'Checking Codex review of this commit again.';
 const waitMarkerDescription = (number) => `Codex review wait started (PR #${number}).`;
 // Timer markers of any PR: PRs with the same head commit and target share the context.
 const WAIT_MARKER = /^Codex review wait started \(PR #[0-9]+\)\.$/;
@@ -209,6 +212,7 @@ const SKIP_DESCRIPTION = /^Codex review (not required for|skipped by label) /;
 // meanwhile. Runs that still disagree after that leave the check pending.
 const MAX_CONFLICT_ROUNDS = 5;
 const DISAGREEING = 'Overlapping gate runs disagree. Re-run this workflow.';
+const RESTARTING = 'Overlapping gate runs keep starting. Re-run this workflow.';
 // The pull_request_target actions that bring a new head. Only their run, or a manual run,
 // requests a review, so that only one run per head commit can post the request.
 const REQUESTING_ACTIONS = ['opened', 'reopened', 'synchronize'];
@@ -333,20 +337,34 @@ async function updateReviewStatus({
     return null;
   };
   const ownStatuses = new Set();
+  // Writes whose response was lost: GitHub may have stored the status anyway, without
+  // this run learning its id. A stored one is recognised by its content.
+  const lostWrites = new Set();
+  const writeKey = (status) => `${status.state}\n${status.description}\n${status.target_url}`;
+  const isOwn = (status) => ownStatuses.has(status.id) || lostWrites.has(writeKey(status));
   const publish = async (result) => {
     if (!(await isCurrent())) return null;
-    const response = await github.rest.repos.createCommitStatus({
-      owner,
-      repo,
-      sha: headSha,
-      // Statuses belong to a commit, not a PR. Different target branches need
-      // distinct requirements because their reviewed diffs can differ.
-      context: statusContext,
-      target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+    const status = {
       state: result.state,
       description: result.description,
-      ...(result.target_url ? { target_url: result.target_url } : {}),
-    });
+      target_url:
+        result.target_url ?? `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+    };
+    let response;
+    try {
+      response = await github.rest.repos.createCommitStatus({
+        owner,
+        repo,
+        sha: headSha,
+        // Statuses belong to a commit, not a PR. Different target branches need
+        // distinct requirements because their reviewed diffs can differ.
+        context: statusContext,
+        ...status,
+      });
+    } catch (error) {
+      lostWrites.add(writeKey(status));
+      throw error;
+    }
     if (response?.data?.id !== undefined) ownStatuses.add(response.data.id);
     return response;
   };
@@ -394,6 +412,9 @@ async function updateReviewStatus({
       scan = await scanStatuses(Math.max(floor, ...all.map((status) => status.id)));
       all.push(...scan.statuses);
     }
+    // Still shifting: what this run read may be incomplete, so it decides nothing on it.
+    if (scan.pages > 1)
+      throw new Error('The statuses of this commit keep changing while the gate reads them.');
     const seen = new Set();
     return all.filter(
       (status) =>
@@ -408,16 +429,25 @@ async function updateReviewStatus({
   // this run reacts to is.
   const latestSinceBaseline = async () => newest(await contextStatuses(baseline));
   // Every run starts with the CHECKING status and finishes with a decision of its own.
-  const isDecision = (status) =>
-    status.description !== CHECKING && !WAIT_MARKER.test(status.description ?? '');
-  const isOtherDecision = (status) => !ownStatuses.has(status.id) && isDecision(status);
+  const isRunning = (status) =>
+    status.description === CHECKING || status.description === RECHECKING;
+  const isDecision = (status) => !isRunning(status) && !WAIT_MARKER.test(status.description ?? '');
+  const isOtherDecision = (status) => !isOwn(status) && isDecision(status);
   // Another run started since `since`: it evaluates newer data than this round.
   // A start status followed by a decision of another run counts as finished; that
   // decision is compared on its own.
   const otherStartedSince = async (since) => {
-    const statuses = (await contextStatuses(since)).filter((status) => !ownStatuses.has(status.id));
+    const statuses = (await contextStatuses(since)).filter((status) => !isOwn(status));
     const decided = newest(statuses.filter(isDecision))?.id ?? since;
     return statuses.some((status) => status.description === CHECKING && status.id > decided);
+  };
+  // A newer run evaluates with fresher data and waits with the same timer, so a waiting
+  // run stops when one started since `since`: overlapping runs do not all poll until
+  // the wait expires.
+  const handOff = async (since) => {
+    if (!(await otherStartedSince(since))) return false;
+    core.info('A newer run of the gate waits for the review.');
+    return true;
   };
   // Decisions of other runs this run disagreed with. A failure of this run must not
   // leave such a success in place. They are kept by content: another run can publish
@@ -443,21 +473,21 @@ async function updateReviewStatus({
   // run has not compared yet stays, and the next round compares it.
   const withdrawSuccess = async () => {
     const latest = await latestSinceBaseline();
-    if (
-      latest?.state !== 'success' ||
-      !(ownStatuses.has(latest.id) || disputed.has(decisionKey(latest)))
-    )
+    if (latest?.state !== 'success' || !(isOwn(latest) || disputed.has(decisionKey(latest))))
       return true;
-    return Boolean(await publish({ state: 'pending', description: CHECKING }));
+    return Boolean(await publish({ state: 'pending', description: RECHECKING }));
   };
   // When this run cannot finish, a decision another run published since this run
   // started stays in place while it is the check's latest status: it is at least as
-  // fresh as anything this run read. Otherwise `fallback` is published, fail-closed.
+  // fresh as anything this run read. So does the start status of another run: that run
+  // still decides, and other runs wait for it while it is visible. Otherwise
+  // `fallback` is published, fail-closed.
   // A success this run disputed is never kept. With `keepSuccess` false, no success is
   // kept: this run disagrees with it. A skip
   // success is never kept: its label may be gone, and this run cannot check that now.
   const yieldOrPublish = async (fallback, { keepSuccess = true } = {}) => {
     const latest = await latestSinceBaseline();
+    if (latest && !isOwn(latest) && isRunning(latest)) return null;
     const success = latest?.state === 'success';
     if (
       latest &&
@@ -472,15 +502,17 @@ async function updateReviewStatus({
       return null;
     return publish(fallback);
   };
+  // Another open PR with the same head commit and target branch shares this check's
+  // status, so a skip of this PR would pass it, too. PRs for other targets have their
+  // own context.
+  const sharedStatus = () =>
+    duplicateDecision({ github, owner, repo, number, headSha, protectedBranches: [baseRef] });
   // Whether a skip decision still holds: its conditions are unchanged and no other open
-  // PR shares the head commit. null when the PR itself changed.
+  // PR shares the status. null when the PR itself changed.
   const skipHolds = async (decision) => {
     const fresh = await getPull();
     if (!isCurrentPull(fresh)) return null;
-    return (
-      skipDecision(fresh)?.description === decision.description &&
-      !(await duplicateDecision({ github, owner, repo, number, headSha, protectedBranches }))
-    );
+    return skipDecision(fresh)?.description === decision.description && !(await sharedStatus());
   };
   const evaluate = () =>
     reviewDecision({
@@ -504,19 +536,27 @@ async function updateReviewStatus({
     let startedAt;
     let deliveryRetries = 0;
     let conflictRounds = 0;
+    // Rounds repeated only because another run started: no run disagreed.
+    let startRounds = 0;
     let snapshotRounds = 0;
-    // While waiting for a review, the newest status already compared: the next wait
-    // round compares everything after it, including what was published during a sleep.
+    // Skip conditions that changed while this run checked them. When they keep changing,
+    // the run stops skipping and evaluates the review instead.
+    let skipChanges = 0;
+    const skipping = () => skipChanges <= MAX_CONFLICT_ROUNDS;
+    // While waiting for a review or its delivery, the newest status already compared:
+    // the next round compares everything after it, including what was published during
+    // a sleep.
     let waitFloor;
-    // A conflict means the runs disagree. Evaluate again, or give up fail-closed.
-    const nextRound = async () => {
-      if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return withdrawSuccess();
+    // A conflict means the runs disagree, or another run started with newer data.
+    // Evaluate again, or give up fail-closed.
+    const nextRound = async (startedOnly = false) => {
+      const rounds = startedOnly ? ++startRounds : ++conflictRounds;
+      if (rounds <= MAX_CONFLICT_ROUNDS) return withdrawSuccess();
+      const description = startedOnly ? RESTARTING : DISAGREEING;
       // A newer decision of another run that blocks merging stays. A success does not:
       // this run still disagrees with it.
-      if (
-        await yieldOrPublish({ state: 'pending', description: DISAGREEING }, { keepSuccess: false })
-      )
-        core.info(DISAGREEING);
+      if (await yieldOrPublish({ state: 'pending', description }, { keepSuccess: false }))
+        core.info(description);
       return false;
     };
     for (;;) {
@@ -526,14 +566,10 @@ async function updateReviewStatus({
       baseline ??= since;
       const latest = await getPull();
       if (!isCurrentPull(latest)) return;
-      let decision = skipDecision(latest);
-      // PRs that share the head commit share the status, so a skip of one PR must not
-      // pass the other. The evaluation then reports the duplicate.
-      if (
-        decision &&
-        (await duplicateDecision({ github, owner, repo, number, headSha, protectedBranches }))
-      )
-        decision = null;
+      let decision = skipping() ? skipDecision(latest) : null;
+      // PRs that share the status must not pass by the skip of one of them. The
+      // evaluation then reports the duplicate.
+      if (decision && (await sharedStatus())) decision = null;
       if (!decision) {
         if (!checking) {
           // A decision another run published since this run started stays visible: the
@@ -557,7 +593,10 @@ async function updateReviewStatus({
           const fresh = await getPull();
           if (!isCurrentPull(fresh)) return;
           // A skip label added meanwhile: the next round publishes the skip instead.
-          if (skipDecision(fresh)) continue;
+          if (skipping() && skipDecision(fresh)) {
+            skipChanges++;
+            continue;
+          }
           // Codex ignores review requests from bots, so this uses the consumer's user token.
           // The marker makes the request idempotent per head commit.
           await requester.rest.issues.createComment({
@@ -600,6 +639,8 @@ async function updateReviewStatus({
             if (await nextRound()) continue;
             return;
           }
+          // A run that started up to here is older than the floor of the later rounds.
+          if (await handOff(since)) return;
         } else {
           // Every later wait round, too: a success another run published meanwhile must
           // not stay in place until the wait expires.
@@ -611,12 +652,7 @@ async function updateReviewStatus({
             if (await nextRound()) continue;
             return;
           }
-          // A newer run evaluates with fresher data and waits with the same timer, so
-          // this one stops: overlapping runs do not all poll until the wait expires.
-          if (await otherStartedSince(floor)) {
-            core.info('A newer run of the gate waits for the review.');
-            return;
-          }
+          if (await handOff(floor)) return;
         }
         const remaining = startedAt + reviewTimeoutMinutes * 60_000 - now();
         if (remaining > 0) {
@@ -629,7 +665,15 @@ async function updateReviewStatus({
         };
       } else if (decision.retry && deliveryRetries++ < 6) {
         // Preserve strict mode's short delivery grace period. Reactions have no
-        // webhook and can arrive just after the completed-summary comment.
+        // webhook and can arrive just after the completed-summary comment. Like a wait
+        // round, every retry compares the decisions of other runs first.
+        const other = await otherDecisionSince(waitFloor ?? since, decision);
+        waitFloor = comparedUpTo;
+        if (other) {
+          checking = true;
+          if (await nextRound()) continue;
+          return;
+        }
         await sleep(5000);
         continue;
       }
@@ -637,17 +681,18 @@ async function updateReviewStatus({
         // Checked again right before the skip success is published.
         const holds = await skipHolds(decision);
         if (holds === null) return;
-        if (!holds) continue;
+        if (!holds) {
+          skipChanges++;
+          continue;
+        }
       }
       // Checked before and after publishing: the other run may publish in between. A
       // success also waits for a run that started since this round: its data is newer,
       // and until it decides, its start status must not be replaced by a stale success.
-      if (
-        (await otherDecisionSince(since, decision)) ||
-        (decision.state === 'success' && (await otherStartedSince(since)))
-      ) {
+      const before = await otherDecisionSince(since, decision);
+      if (before || (decision.state === 'success' && (await otherStartedSince(since)))) {
         checking = true;
-        if (await nextRound()) continue;
+        if (await nextRound(!before)) continue;
         return;
       }
       if (!(await publish(decision))) return;
@@ -662,18 +707,16 @@ async function updateReviewStatus({
           // published it.
           disputed.add(decisionKey(decision));
           if (!(await withdrawSuccess())) return;
+          skipChanges++;
           continue;
         }
       }
       // A run that started during the write may stop before it decides, so a success
       // must not hide its start status either.
-      if (
-        !(await otherDecisionSince(since, decision)) &&
-        !(decision.state === 'success' && (await otherStartedSince(since)))
-      )
-        return;
+      const after = await otherDecisionSince(since, decision);
+      if (!after && !(decision.state === 'success' && (await otherStartedSince(since)))) return;
       checking = true;
-      if (!(await nextRound())) return;
+      if (!(await nextRound(!after))) return;
     }
   } catch (error) {
     const unable = {
@@ -743,6 +786,12 @@ export default async function runGate({
   // A duplicate PR may have made another PR's shared status pending. Refresh the
   // original when the duplicate closes or moves to a different head commit.
   const sender = context.payload.sender?.login;
+  // Only the events that can end the duplicate: it closes, moves to another commit or
+  // to another base branch.
+  const endsDuplicate =
+    context.payload.pull_request !== undefined &&
+    (['closed', 'synchronize'].includes(context.payload.action) ||
+      (context.payload.action === 'edited' && context.payload.changes?.base !== undefined));
   const requestingRefreshes = new Set();
   const affectedHeads = [context.payload.before, context.payload.pull_request?.head?.sha].filter(
     Boolean,
@@ -759,7 +808,8 @@ export default async function runGate({
       numbers.add(pull.number);
       // Whoever opens a PR with the same head can close it again. Only the refreshed
       // PR's own author makes its run ask for a review with the configured token.
-      if (sender !== undefined && pull.user?.login === sender) requestingRefreshes.add(pull.number);
+      if (endsDuplicate && sender !== undefined && pull.user?.login === sender)
+        requestingRefreshes.add(pull.number);
     }
   }
   const results = await Promise.allSettled(
