@@ -338,16 +338,26 @@ async function updateReviewStatus({
     ).filter((status) => status.context === statusContext);
   const latestStatusId = async () =>
     Math.max(0, ...(await contextStatuses()).map((status) => status.id ?? 0));
+  // Every run starts with the CHECKING status and finishes with a decision of its own.
+  const isOtherDecision = (status, since) =>
+    status.id > since &&
+    !ownStatuses.has(status.id) &&
+    status.description !== CHECKING &&
+    status.description !== waitMarkerDescription(number);
   const otherDecisionSince = async (since, decision) =>
     (await contextStatuses()).some(
       (status) =>
-        status.id > since &&
-        !ownStatuses.has(status.id) &&
-        // Every run starts with this status and finishes with a decision of its own.
-        status.description !== CHECKING &&
-        status.description !== waitMarkerDescription(number) &&
+        isOtherDecision(status, since) &&
         (status.state !== decision.state || status.description !== decision.description),
     );
+  // GitHub shows the newest status of a context. Only when that is another run's newer
+  // decision does it outrank a failure of this run.
+  const otherDecisionIsLatest = async (since) => {
+    const statuses = await contextStatuses();
+    if (!statuses.length) return false;
+    const latest = statuses.reduce((a, b) => ((b.id ?? 0) > (a.id ?? 0) ? b : a));
+    return isOtherDecision(latest, since);
+  };
   const evaluate = () =>
     reviewDecision({
       github,
@@ -451,14 +461,15 @@ async function updateReviewStatus({
     }
   } catch (error) {
     // A decision another run published after this run started its evaluation is newer
-    // than this failure and stays. If that cannot be checked, the error is published.
-    const unable = {
-      state: 'error',
-      description: 'Unable to verify Codex review. Re-run this workflow.',
-    };
-    const newer =
-      since !== undefined && (await otherDecisionSince(since, unable).catch(() => false));
-    if (!newer) await publish(unable);
+    // than this failure and stays, but only while it is still the latest status: this
+    // run may have overwritten it already. If that cannot be checked, the error is
+    // published.
+    const newer = since !== undefined && (await otherDecisionIsLatest(since).catch(() => false));
+    if (!newer)
+      await publish({
+        state: 'error',
+        description: 'Unable to verify Codex review. Re-run this workflow.',
+      });
     throw error;
   }
 }
@@ -495,10 +506,16 @@ export default async function runGate({
   if (!Number.isSafeInteger(number) || number <= 0)
     throw new Error('A valid PR number is required.');
   const numbers = new Set([number]);
+  // The run of the event that brought the head asks, and so does the run of Codex
+  // completing its summary: a review still running at the push hides whether the
+  // changes differ until it completes, when no push-event run is left to ask.
   const requestsReview =
     context.payload.inputs?.pr !== undefined ||
     (context.payload.pull_request !== undefined &&
-      REQUESTING_ACTIONS.includes(context.payload.action));
+      REQUESTING_ACTIONS.includes(context.payload.action)) ||
+    (context.payload.comment?.user?.id === CODEX_BOT_ID &&
+      ['created', 'edited'].includes(context.payload.action) &&
+      completedReview(context.payload.comment.body) !== null);
   // A duplicate PR may have made another PR's shared status pending. Refresh the
   // original when the duplicate closes or moves to a different head commit.
   const affectedHeads = [context.payload.before, context.payload.pull_request?.head?.sha].filter(

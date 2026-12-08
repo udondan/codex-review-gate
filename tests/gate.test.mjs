@@ -607,6 +607,27 @@ describe('overlapping runs', () => {
     expect(states(fixture)).toEqual([['pending', CHECKING]]);
   });
 
+  it('publishes the error when its own decision already replaced the newer one', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.state === 'success') {
+        // Another run publishes between the check and this run's success, and the
+        // check after publishing fails once.
+        statusHistory.push(otherRun({ id: 1000.5, state: 'pending', description: WAITING }));
+        fixture.api.statuses.mockRejectedValueOnce(new Error('API unavailable'));
+      }
+      return publish(status);
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
   it('publishes the error when it cannot check for a newer decision', async () => {
     const fixture = setup();
     fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
@@ -1425,8 +1446,17 @@ describe('rebased reviews', () => {
     );
   });
 
+  const codexComment = (body, user = BOT, action = 'edited') => ({
+    issue: { number: 3, pull_request: {} },
+    action,
+    comment: { user, body },
+  });
+
   it.each([
     ['a Codex comment', { issue: { number: 3, pull_request: {} }, action: 'created' }],
+    ['an unfinished Codex summary', codexComment('<!-- codex-pull-request-review-summary -->')],
+    ['a completed summary by someone else', codexComment(OLD_ROW_BODY, { id: 1, login: 'x' })],
+    ['a deleted Codex summary', codexComment(OLD_ROW_BODY, BOT, 'deleted')],
     ['a label change', { action: 'labeled', pull_request: { number: 3 } }],
     ['a description edit', { action: 'edited', pull_request: { number: 3 } }],
   ])('leaves the request to the run of the push, not of %s', async (_label, payload) => {
@@ -1440,6 +1470,14 @@ describe('rebased reviews', () => {
         description: 'Changes differ from the reviewed commit. Waiting for a new Codex review.',
       }),
     );
+  });
+
+  it('requests when Codex completes the review that was still running at the push', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    fixture.context.payload = codexComment(OLD_ROW_BODY);
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
   });
 
   it('requests from a manual run', async () => {
