@@ -1524,6 +1524,23 @@ describe('rebased reviews', () => {
     expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
   });
 
+  it('requests for the original PR when its duplicate closes', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    const original = { ...PULL, number: 3 };
+    const duplicate = { ...PULL, number: 4, state: 'closed' };
+    fixture.api.openPulls.mockResolvedValue([original]);
+    fixture.api.pull.mockImplementation(async ({ pull_number }) => ({
+      data: pull_number === 3 ? original : duplicate,
+    }));
+    fixture.context.payload = { action: 'closed', pull_request: duplicate };
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    expect(requester.rest.issues.createComment).toHaveBeenCalledWith(
+      expect.objectContaining({ issue_number: 3 }),
+    );
+  });
+
   it('requests from a manual run', async () => {
     const requester = requesterMock();
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });

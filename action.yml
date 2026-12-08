@@ -27,7 +27,7 @@ inputs:
     description: Accept a Codex review of an earlier commit when the PR's changes are unchanged, e.g. after a rebase onto the target branch.
     default: 'false'
   review-request-token:
-    description: User token that comments "@codex review" when the changes differ from the reviewed commit, from the run of the push that brought the head, of Codex completing its review summary, of removing a skip label, or a manual run. Codex ignores requests from bots. Leave empty to never request.
+    description: User token that comments "@codex review" when the changes differ from the reviewed commit, from the run of the push that brought the head, of Codex completing its review summary, of removing a skip label, of refreshing a PR after its duplicate closed or moved, or a manual run. Codex ignores requests from bots. Leave empty to never request.
     default: ''
   pull-request-number:
     description: PR number for manual runs. Otherwise inferred from the triggering event.

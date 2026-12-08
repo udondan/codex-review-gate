@@ -552,7 +552,9 @@ export default async function runGate({
         skipLabels,
         acceptRebasedReviews,
         requester,
-        requestReview: requestsReview && pr === number,
+        // A PR refreshed because its duplicate closed or moved was blocked by that
+        // duplicate when its own push came, so its push-event run could not ask.
+        requestReview: pr === number ? requestsReview : true,
         now,
         sleep,
       }),
