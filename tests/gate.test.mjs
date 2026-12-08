@@ -69,6 +69,7 @@ function setup({
   sleep,
   statusHistory = [],
 } = {}) {
+  let nextStatusId = 1000;
   const api = {
     openPulls: vi.fn().mockResolvedValue(openPulls),
     timeline: vi.fn().mockResolvedValue([]),
@@ -85,6 +86,7 @@ function setup({
       ),
     status: vi.fn().mockImplementation((status) => {
       const data = {
+        id: nextStatusId++,
         ...status,
         creator: { id: ACTIONS_BOT_ID },
         created_at: new Date(now()).toISOString(),
@@ -446,6 +448,107 @@ describe('publishing the merge requirement', () => {
   });
 });
 
+describe('overlapping runs', () => {
+  const otherRun = (overrides = {}) => ({
+    id: 5000,
+    sha: HEAD,
+    context: 'Codex review (dev)',
+    state: 'success',
+    description: 'Codex reviewed this commit. All review threads must also be resolved.',
+    ...overrides,
+  });
+  const states = (fixture) =>
+    fixture.api.status.mock.calls.map(([status]) => [status.state, status.description]);
+  const WAITING = 'Waiting for Codex to review this commit.';
+  const CHECKING = 'Checking Codex review of this commit.';
+  const REVIEWED = 'Codex reviewed this commit. All review threads must also be resolved.';
+
+  it('evaluates again instead of overwriting a decision published during its evaluation', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments
+      .mockImplementationOnce(async () => {
+        statusHistory.push(otherRun());
+        return [];
+      })
+      .mockResolvedValue([SUMMARY]);
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('evaluates again when another run publishes right after its own decision', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockResolvedValueOnce([]).mockResolvedValue([SUMMARY]);
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.description === WAITING) statusHistory.push(otherRun({ id: 9000 }));
+      return response;
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it('publishes once when the other run reached the same decision', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun());
+      return [SUMMARY];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+    ]);
+  });
+
+  it.each([
+    ['the start status', { state: 'pending', description: CHECKING }],
+    ['the timer marker', { state: 'pending', description: 'Codex review wait started (PR #3).' }],
+    ['a status for another target', { context: 'Codex review (main)' }],
+    ['a status published before its evaluation', { id: 1 }],
+  ])('ignores %s of another run', async (_label, overrides) => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun(overrides));
+      return [];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('stops evaluating again after a bounded number of conflicts', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory, comments: [] });
+    let id = 5000;
+    fixture.api.comments.mockImplementation(async () => {
+      statusHistory.push(otherRun({ id: id++ }));
+      return [];
+    });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(4);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+});
+
 describe('standalone branch configuration', () => {
   it('defaults to main and accepts distinct literal names', () => {
     expect(parseBranches()).toEqual(['main']);
@@ -757,7 +860,9 @@ describe('optional review timeout', () => {
     const fixture = timeoutSetup({ comments: [SUMMARY] });
     await fixture.run();
     expect(fixture.sleep).not.toHaveBeenCalled();
-    expect(fixture.api.statuses).not.toHaveBeenCalled();
+    expect(fixture.api.status).not.toHaveBeenCalledWith(
+      expect.objectContaining({ description: marker().description }),
+    );
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({
         state: 'success',
@@ -841,7 +946,9 @@ describe('optional review timeout', () => {
     });
     await fixture.run();
     expect(fixture.sleep).not.toHaveBeenCalled();
-    expect(fixture.api.statuses).not.toHaveBeenCalled();
+    expect(fixture.api.status).not.toHaveBeenCalledWith(
+      expect.objectContaining({ description: marker().description }),
+    );
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'pending' }),
     );
@@ -1246,6 +1353,19 @@ describe('rebased reviews', () => {
         description: 'Changes differ from the reviewed commit. Requested a new Codex review.',
       }),
     );
+  });
+
+  it('does not request again when an overlapping run requested meanwhile', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    fixture.api.comments
+      .mockResolvedValueOnce([OLD_SUMMARY])
+      .mockResolvedValue([
+        OLD_SUMMARY,
+        { id: 7, user: { id: 5 }, body: `@codex review\n\n${requestMarker(HEAD)}` },
+      ]);
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
   });
 
   it('does not request again when the marker for this head exists', async () => {

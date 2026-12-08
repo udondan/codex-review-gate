@@ -184,6 +184,11 @@ export async function reviewDecision({
 
 export const requestMarker = (sha) => `<!-- codex-review-gate: review requested for ${sha} -->`;
 
+const CHECKING = 'Checking Codex review of this commit.';
+const waitMarkerDescription = (number) => `Codex review wait started (PR #${number}).`;
+// How often a run re-evaluates because another run published a different decision meanwhile.
+const MAX_CONFLICT_ROUNDS = 3;
+
 // The changes a PR head brings relative to its merge base with the target branch, in a
 // form that survives a rebase: hunk line numbers are dropped, everything else is kept.
 // Returns null when GitHub cannot show the full comparison, so callers fail closed.
@@ -215,7 +220,7 @@ export async function pullChanges({ github, owner, repo, baseRef, sha }) {
 // Never infer review age from commit dates, comment edits, or an untrusted status.
 async function waitStartedAt({ github, context, number, headSha, statusContext, publish, now }) {
   const { owner, repo } = context.repo;
-  const description = `Codex review wait started (PR #${number}).`;
+  const description = waitMarkerDescription(number);
   const runPrefix = `${context.serverUrl}/${owner}/${repo}/actions/runs/`;
   const isMarker = (status) =>
     status.context === statusContext &&
@@ -284,9 +289,10 @@ async function updateReviewStatus({
     const latest = await getPull();
     return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
   };
+  const ownStatuses = new Set();
   const publish = async (result) => {
     if (!(await isCurrent())) return null;
-    return github.rest.repos.createCommitStatus({
+    const response = await github.rest.repos.createCommitStatus({
       owner,
       repo,
       sha: headSha,
@@ -298,7 +304,34 @@ async function updateReviewStatus({
       description: result.description,
       ...(result.target_url ? { target_url: result.target_url } : {}),
     });
+    if (response?.data?.id !== undefined) ownStatuses.add(response.data.id);
+    return response;
   };
+  // Runs of the workflow overlap: there is no concurrency group, because GitHub cancels
+  // queued runs of a group and shows each cancelled run as a failed check. A run whose
+  // evaluation started before another run published must not overwrite that newer
+  // decision with one based on older data, so it evaluates again instead.
+  const contextStatuses = async () =>
+    (
+      await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+        owner,
+        repo,
+        ref: headSha,
+        per_page: 100,
+      })
+    ).filter((status) => status.context === statusContext);
+  const latestStatusId = async () =>
+    Math.max(0, ...(await contextStatuses()).map((status) => status.id ?? 0));
+  const otherDecisionSince = async (since, decision) =>
+    (await contextStatuses()).some(
+      (status) =>
+        status.id > since &&
+        !ownStatuses.has(status.id) &&
+        // Every run starts with this status and finishes with a decision of its own.
+        status.description !== CHECKING &&
+        status.description !== waitMarkerDescription(number) &&
+        (status.state !== decision.state || status.description !== decision.description),
+    );
   try {
     // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
     // The author is GitHub's PR author identity, not a value taken from PR content.
@@ -312,13 +345,12 @@ async function updateReviewStatus({
       if (await publish(result)) core.info(result.description);
       return;
     }
-    if (
-      !(await publish({ state: 'pending', description: 'Checking Codex review of this commit.' }))
-    )
-      return;
+    if (!(await publish({ state: 'pending', description: CHECKING }))) return;
     let startedAt;
     let deliveryRetries = 0;
+    let conflictRounds = 0;
     while (await isCurrent()) {
+      const since = await latestStatusId();
       let decision = await reviewDecision({
         github,
         owner,
@@ -333,12 +365,20 @@ async function updateReviewStatus({
         // Codex ignores review requests from bots, so this uses the consumer's user token.
         // The marker makes the request idempotent per head commit.
         if (!(await isCurrent())) return;
-        await requester.rest.issues.createComment({
+        // An overlapping run may have asked since this run read the comments.
+        const latestComments = await github.paginate(github.rest.issues.listComments, {
           owner,
           repo,
           issue_number: number,
-          body: `@codex review\n\n${requestMarker(headSha)}`,
+          per_page: 100,
         });
+        if (!latestComments.some((comment) => comment.body?.includes(requestMarker(headSha))))
+          await requester.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: number,
+            body: `@codex review\n\n${requestMarker(headSha)}`,
+          });
         decision = {
           ...decision,
           requested: true,
@@ -371,7 +411,19 @@ async function updateReviewStatus({
         await sleep(5000);
         continue;
       }
-      if (await publish(decision)) core.info(decision.description);
+      const conflict = async () =>
+        conflictRounds < MAX_CONFLICT_ROUNDS && (await otherDecisionSince(since, decision));
+      // Checked before and after publishing: the other run may publish in between.
+      if (await conflict()) {
+        conflictRounds++;
+        continue;
+      }
+      if (!(await publish(decision))) return;
+      core.info(decision.description);
+      if (await conflict()) {
+        conflictRounds++;
+        continue;
+      }
       return;
     }
   } catch (error) {

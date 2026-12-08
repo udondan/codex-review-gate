@@ -23,7 +23,7 @@ The gate works on GitHub.com and has no connection to your application's languag
 3. Open a PR against a configured branch so the action publishes its status. The status can be pending while you configure protection.
 4. In that branch's protection rule or ruleset, require `Codex review (main)` (or the exact corresponding branch name), select **GitHub Actions** as its expected source, and enable **Require conversation resolution**. Keep your CI requirements enabled too. For example, `develop` needs `Codex review (develop)`; requiring one branch's status on another branch will block it indefinitely.
 
-The example workflow includes the necessary triggers, permissions, per-PR concurrency and manual rerun input. A `uses` step alone does not configure them. Install the workflow on the default branch so comment events and manual dispatch can reach it. Protect that branch and review changes to this workflow as trusted infrastructure.
+The example workflow includes the necessary triggers, permissions and manual rerun input. A `uses` step alone does not configure them. Install the workflow on the default branch so comment events and manual dispatch can reach it. Protect that branch and review changes to this workflow as trusted infrastructure.
 
 For an immutable installation, replace the release tag with its full commit SHA from [the release](https://github.com/lakshyashastri/codex-review-gate/releases). There is no installation or checkout step in the gate job.
 
@@ -118,7 +118,7 @@ steps:
       review-timeout-minutes: '12'
 ```
 
-Keep all the triggers, permissions and concurrency settings from the complete example workflow. The action polls every 30 seconds during the wait; no scheduled workflow is needed. It can pass earlier when the normal review evidence arrives. This consumes GitHub Actions runner time while waiting. Workflow queueing and API latency mean twelve minutes is a review waiting period, not an exact guarantee measured from the push.
+Keep all the triggers and permissions from the complete example workflow. The action polls every 30 seconds during the wait; no scheduled workflow is needed. It can pass earlier when the normal review evidence arrives. This consumes GitHub Actions runner time while waiting. Workflow queueing and API latency mean twelve minutes is a review waiting period, not an exact guarantee measured from the push.
 
 The clock starts when the gate first records that it is waiting for a review of this PR's current commit and target branch. A pending commit status records the start using GitHub's timestamp. Reruns, workflow cancellation and summary edits reuse that clock. A new head commit starts a new clock; enabling the option on an existing PR also starts fresh unless this marker already exists. Commit author dates and older unmarked pending statuses cannot backdate it. Use the default `github-token`: timeout markers must be authored by GitHub Actions' verified bot (numeric account ID `41898282`) and link to a workflow run in this repository.
 
@@ -146,6 +146,7 @@ The optional timeout above is a separate path to success; it does not change the
 This is a lightweight merge gate, not an absolute per-PR lock:
 
 - **Shared commit statuses.** GitHub associates statuses with commits. A second PR reusing an approved commit can briefly inherit success before its workflow runs. The action blocks detected duplicate open PRs against configured targets and refreshes related statuses when duplicates move or close, but concurrent runs can still overwrite shared statuses. Keep open PRs on distinct commits. If a refresh is missed, rerun the workflow for the affected PR.
+- **Overlapping runs.** The example workflow has no concurrency group: GitHub would cancel queued runs of the group and show each cancelled run as a failed check. Runs for the same PR can overlap instead. Before and after publishing, a run looks for a different decision that another run published while it was evaluating, and evaluates again rather than overwriting it, up to three times. With a review timeout, each overlapping run waits on its own, which uses more runner time.
 - **Retargeted PRs.** Codex's summary identifies a commit, not the reviewed base branch. Any recorded target-branch change blocks the PR, even if a later review completes. Open a new PR against the intended target.
 - **Observed summary format.** The parser uses Codex's observed Markdown output, not a stable public completion API. Unknown or changed formats remain pending in strict mode until the parser is updated. With a review timeout enabled, they can pass once its wait expires. API failures always produce an error status instead of success.
 - **Reaction delivery.** Codex's comment creation/edits trigger checks. Reactions have no dedicated workflow trigger; the action waits up to 30 seconds for a submitted review or 👍 after a completed summary appears. If it arrives later in strict mode, run **Codex review gate** from Actions with the PR number. With a timeout enabled, the action continues checking during its configured wait.
