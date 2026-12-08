@@ -516,7 +516,6 @@ describe('overlapping runs', () => {
     ['the start status', { state: 'pending', description: CHECKING }],
     ['the timer marker', { state: 'pending', description: 'Codex review wait started (PR #3).' }],
     ['a status for another target', { context: 'Codex review (main)' }],
-    ['a status published before its evaluation', { id: 1 }],
   ])('ignores %s of another run', async (_label, overrides) => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
@@ -532,7 +531,17 @@ describe('overlapping runs', () => {
     ]);
   });
 
-  it('stops evaluating again after a bounded number of conflicts', async () => {
+  it('ignores a decision another run published before this evaluation', async () => {
+    const fixture = setup({ statusHistory: [otherRun({ id: 1 })], comments: [] });
+    await fixture.run();
+    expect(fixture.api.comments).toHaveBeenCalledTimes(1);
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', WAITING],
+    ]);
+  });
+
+  it('leaves the check pending when the runs keep disagreeing', async () => {
     const statusHistory = [];
     const fixture = setup({ statusHistory, comments: [] });
     let id = 5000;
@@ -541,11 +550,71 @@ describe('overlapping runs', () => {
       return [];
     });
     await fixture.run();
-    expect(fixture.api.comments).toHaveBeenCalledTimes(4);
+    expect(fixture.api.comments).toHaveBeenCalledTimes(6);
     expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['pending', 'Overlapping gate runs disagree. Re-run this workflow.'],
+    ]);
+  });
+
+  it('withdraws a skip success when the label is gone and another run decided otherwise', async () => {
+    const statusHistory = [];
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    fixture.api.pull.mockResolvedValue({ data: labelled });
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.state === 'success') {
+        // The label is removed and the run of that event publishes its decision.
+        fixture.api.pull.mockResolvedValue({ data: PULL });
+        statusHistory.push(otherRun({ id: 9000, state: 'pending', description: WAITING }));
+      }
+      return response;
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['success', 'Codex review skipped by label skip-codex.'],
       ['pending', CHECKING],
       ['pending', WAITING],
     ]);
+  });
+
+  it('reads the skip label again when it evaluates again', async () => {
+    const statusHistory = [];
+    const skipped = 'Codex review skipped by label skip-codex.';
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      fixture.api.pull.mockResolvedValue({ data: { ...PULL, labels: [{ name: 'skip-codex' }] } });
+      statusHistory.push(otherRun({ description: skipped }));
+      return [];
+    });
+    await fixture.run();
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', skipped],
+    ]);
+  });
+
+  it('does not replace a newer decision with an error', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    fixture.api.comments.mockImplementationOnce(async () => {
+      statusHistory.push(otherRun());
+      throw new Error('API unavailable');
+    });
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([['pending', CHECKING]]);
+  });
+
+  it('publishes the error when it cannot check for a newer decision', async () => {
+    const fixture = setup();
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    fixture.api.statuses.mockResolvedValueOnce([]).mockRejectedValue(new Error('down'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'error' }),
+    );
   });
 });
 
@@ -1244,6 +1313,7 @@ describe('rebased reviews', () => {
     files,
   } = {}) {
     const fixture = setup({ comments, reactions: [THUMB] });
+    fixture.context.payload = { action: 'synchronize', pull_request: { number: 3 } };
     fixture.api.commit.mockImplementation(({ ref }) =>
       Promise.resolve({
         data:
@@ -1355,7 +1425,54 @@ describe('rebased reviews', () => {
     );
   });
 
-  it('does not request again when an overlapping run requested meanwhile', async () => {
+  it.each([
+    ['a Codex comment', { issue: { number: 3, pull_request: {} }, action: 'created' }],
+    ['a label change', { action: 'labeled', pull_request: { number: 3 } }],
+    ['a description edit', { action: 'edited', pull_request: { number: 3 } }],
+  ])('leaves the request to the run of the push, not of %s', async (_label, payload) => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    fixture.context.payload = payload;
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        description: 'Changes differ from the reviewed commit. Waiting for a new Codex review.',
+      }),
+    );
+  });
+
+  it('requests from a manual run', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    fixture.context.payload = { inputs: { pr: '3' } };
+    await fixture.run();
+    expect(requester.rest.issues.createComment).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not request when the head moves right before the request', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    const pulls = [PULL, PULL, PULL];
+    fixture.api.pull.mockImplementation(async () => ({
+      data: pulls.shift() ?? { ...PULL, head: { sha: OTHER_HEAD } },
+    }));
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it('does not request when the review completed meanwhile', async () => {
+    const requester = requesterMock();
+    const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
+    fixture.api.comments.mockResolvedValueOnce([OLD_SUMMARY]).mockResolvedValue([SUMMARY]);
+    await fixture.run();
+    expect(requester.rest.issues.createComment).not.toHaveBeenCalled();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success' }),
+    );
+  });
+
+  it('does not request again when someone requested meanwhile', async () => {
     const requester = requesterMock();
     const fixture = rebaseFixture({ newPatch: '@@ -1 +1 @@\n+other', requester });
     fixture.api.comments

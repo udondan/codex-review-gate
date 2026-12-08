@@ -186,8 +186,13 @@ export const requestMarker = (sha) => `<!-- codex-review-gate: review requested 
 
 const CHECKING = 'Checking Codex review of this commit.';
 const waitMarkerDescription = (number) => `Codex review wait started (PR #${number}).`;
-// How often a run re-evaluates because another run published a different decision meanwhile.
-const MAX_CONFLICT_ROUNDS = 3;
+// How often a run evaluates again because another run published a different decision
+// meanwhile. Runs that still disagree after that leave the check pending.
+const MAX_CONFLICT_ROUNDS = 5;
+const DISAGREEING = 'Overlapping gate runs disagree. Re-run this workflow.';
+// The pull_request_target actions that bring a new head. Only their run, or a manual run,
+// requests a review, so that only one run per head commit can post the request.
+const REQUESTING_ACTIONS = ['opened', 'reopened', 'synchronize'];
 
 // The changes a PR head brings relative to its merge base with the target branch, in a
 // form that survives a rebase: hunk line numbers are dropped, everything else is kept.
@@ -262,6 +267,7 @@ async function updateReviewStatus({
   skipLabels = [],
   acceptRebasedReviews = false,
   requester = null,
+  requestReview = false,
   now,
   sleep,
 }) {
@@ -273,21 +279,31 @@ async function updateReviewStatus({
   const headSha = pull.head.sha;
   const baseRef = pull.base.ref;
   const statusContext = `Codex review (${baseRef})`;
-  const author = pull.user?.login ?? '';
-  const headRef = pull.head.ref ?? '';
-  // Only branches of this repository count: anyone can name a fork branch the same way.
-  const sameRepo = pull.head.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-  const skipReason = skipAuthors.includes(author.toLowerCase())
-    ? `PRs by ${author}`
-    : sameRepo && skipBranches.some((pattern) => matchesBranch(pattern, headRef))
-      ? `PRs from branch ${headRef}`
-      : null;
-  const skipLabel = (pull.labels ?? [])
-    .map((label) => label.name ?? '')
-    .find((name) => skipLabels.includes(name.toLowerCase()));
-  const isCurrent = async () => {
-    const latest = await getPull();
-    return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
+  const isCurrentPull = (latest) =>
+    latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
+  const isCurrent = async () => isCurrentPull(await getPull());
+  // Consumers opt in per author, branch or label, e.g. dependency bots whose PRs need no
+  // Codex review. The author is GitHub's PR author identity, not a value taken from PR
+  // content. Labels change at any time, so every evaluation reads them again.
+  const skipDecision = (latest) => {
+    const author = latest.user?.login ?? '';
+    const headRef = latest.head.ref ?? '';
+    // Only branches of this repository count: anyone can name a fork branch the same way.
+    const sameRepo =
+      latest.head.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+    const skipReason = skipAuthors.includes(author.toLowerCase())
+      ? `PRs by ${author}`
+      : sameRepo && skipBranches.some((pattern) => matchesBranch(pattern, headRef))
+        ? `PRs from branch ${headRef}`
+        : null;
+    if (skipReason)
+      return { state: 'success', description: `Codex review not required for ${skipReason}.` };
+    const skipLabel = (latest.labels ?? [])
+      .map((label) => label.name ?? '')
+      .find((name) => skipLabels.includes(name.toLowerCase()));
+    if (skipLabel)
+      return { state: 'success', description: `Codex review skipped by label ${skipLabel}.` };
+    return null;
   };
   const ownStatuses = new Set();
   const publish = async (result) => {
@@ -332,58 +348,62 @@ async function updateReviewStatus({
         status.description !== waitMarkerDescription(number) &&
         (status.state !== decision.state || status.description !== decision.description),
     );
+  const evaluate = () =>
+    reviewDecision({
+      github,
+      owner,
+      repo,
+      number,
+      headSha,
+      protectedBranches,
+      baseRef,
+      acceptRebasedReviews,
+    });
+  let since;
   try {
-    // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
-    // The author is GitHub's PR author identity, not a value taken from PR content.
-    if (skipReason || skipLabel) {
-      const result = {
-        state: 'success',
-        description: skipReason
-          ? `Codex review not required for ${skipReason}.`
-          : `Codex review skipped by label ${skipLabel}.`,
-      };
-      if (await publish(result)) core.info(result.description);
-      return;
-    }
-    if (!(await publish({ state: 'pending', description: CHECKING }))) return;
+    let checking = false;
     let startedAt;
     let deliveryRetries = 0;
     let conflictRounds = 0;
-    while (await isCurrent()) {
-      const since = await latestStatusId();
-      let decision = await reviewDecision({
-        github,
-        owner,
-        repo,
-        number,
-        headSha,
-        protectedBranches,
-        baseRef,
-        acceptRebasedReviews,
-      });
-      if (decision.changed && requester && !decision.requested) {
-        // Codex ignores review requests from bots, so this uses the consumer's user token.
-        // The marker makes the request idempotent per head commit.
-        if (!(await isCurrent())) return;
-        // An overlapping run may have asked since this run read the comments.
-        const latestComments = await github.paginate(github.rest.issues.listComments, {
-          owner,
-          repo,
-          issue_number: number,
-          per_page: 100,
-        });
-        if (!latestComments.some((comment) => comment.body?.includes(requestMarker(headSha))))
+    // A conflict means the runs disagree. Evaluate again, or give up fail-closed.
+    const nextRound = async () => {
+      if (++conflictRounds <= MAX_CONFLICT_ROUNDS) return true;
+      if (await publish({ state: 'pending', description: DISAGREEING })) core.info(DISAGREEING);
+      return false;
+    };
+    for (;;) {
+      const latest = await getPull();
+      if (!isCurrentPull(latest)) return;
+      since = await latestStatusId();
+      let decision = skipDecision(latest);
+      if (!decision) {
+        if (!checking) {
+          if (!(await publish({ state: 'pending', description: CHECKING }))) return;
+          checking = true;
+        }
+        decision = await evaluate();
+      }
+      if (decision.changed && requester && requestReview && !decision.requested) {
+        // Only the run of the event that brought this head, or a manual run, asks for a
+        // review, so overlapping runs do not both ask. Evaluate once more right before
+        // asking: the review may have completed, or someone may have asked meanwhile.
+        decision = await evaluate();
+        if (decision.changed && !decision.requested) {
+          if (!(await isCurrent())) return;
+          // Codex ignores review requests from bots, so this uses the consumer's user token.
+          // The marker makes the request idempotent per head commit.
           await requester.rest.issues.createComment({
             owner,
             repo,
             issue_number: number,
             body: `@codex review\n\n${requestMarker(headSha)}`,
           });
-        decision = {
-          ...decision,
-          requested: true,
-          description: 'Changes differ from the reviewed commit. Requested a new Codex review.',
-        };
+          decision = {
+            ...decision,
+            requested: true,
+            description: 'Changes differ from the reviewed commit. Requested a new Codex review.',
+          };
+        }
       }
       if (reviewTimeoutMinutes > 0 && decision.reason === 'WAITING_FOR_REVIEW') {
         startedAt ??= await waitStartedAt({
@@ -411,26 +431,34 @@ async function updateReviewStatus({
         await sleep(5000);
         continue;
       }
-      const conflict = async () =>
-        conflictRounds < MAX_CONFLICT_ROUNDS && (await otherDecisionSince(since, decision));
       // Checked before and after publishing: the other run may publish in between.
-      if (await conflict()) {
-        conflictRounds++;
-        continue;
+      if (await otherDecisionSince(since, decision)) {
+        if (await nextRound()) continue;
+        return;
       }
       if (!(await publish(decision))) return;
       core.info(decision.description);
-      if (await conflict()) {
-        conflictRounds++;
-        continue;
-      }
-      return;
+      if (!(await otherDecisionSince(since, decision))) return;
+      // This decision may be the stale one. A success must not stay in place while
+      // the next round evaluates, which can wait for a review.
+      if (
+        decision.state === 'success' &&
+        !(await publish({ state: 'pending', description: CHECKING }))
+      )
+        return;
+      checking = true;
+      if (!(await nextRound())) return;
     }
   } catch (error) {
-    await publish({
+    // A decision another run published after this run started its evaluation is newer
+    // than this failure and stays. If that cannot be checked, the error is published.
+    const unable = {
       state: 'error',
       description: 'Unable to verify Codex review. Re-run this workflow.',
-    });
+    };
+    const newer =
+      since !== undefined && (await otherDecisionSince(since, unable).catch(() => false));
+    if (!newer) await publish(unable);
     throw error;
   }
 }
@@ -467,6 +495,10 @@ export default async function runGate({
   if (!Number.isSafeInteger(number) || number <= 0)
     throw new Error('A valid PR number is required.');
   const numbers = new Set([number]);
+  const requestsReview =
+    context.payload.inputs?.pr !== undefined ||
+    (context.payload.pull_request !== undefined &&
+      REQUESTING_ACTIONS.includes(context.payload.action));
   // A duplicate PR may have made another PR's shared status pending. Refresh the
   // original when the duplicate closes or moves to a different head commit.
   const affectedHeads = [context.payload.before, context.payload.pull_request?.head?.sha].filter(
@@ -497,6 +529,7 @@ export default async function runGate({
         skipLabels,
         acceptRebasedReviews,
         requester,
+        requestReview: requestsReview && pr === number,
         now,
         sleep,
       }),
