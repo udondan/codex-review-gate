@@ -1333,6 +1333,51 @@ describe('overlapping runs', () => {
     expect(fixture.api.status).toHaveBeenLastCalledWith(expect.objectContaining(hidden));
   });
 
+  it('fails closed when another run decides while it restores a hidden success', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const nextId = () => Math.max(999, ...statusHistory.map((s) => s.id)) + 1;
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      // Another run decides after this run checked for decisions, before its start.
+      if (status.description === CHECKING) statusHistory.push(otherRun({ id: nextId() }));
+      // A third run publishes pending after this run read the statuses for the restore.
+      if (status.state === 'success')
+        statusHistory.push(otherRun({ id: nextId(), state: 'pending', description: 'Waiting.' }));
+      return publish(status);
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture)).toEqual([
+      ['pending', CHECKING],
+      ['success', REVIEWED],
+      ['error', 'Unable to verify Codex review. Re-run this workflow.'],
+    ]);
+  });
+
+  it('fails closed when it cannot check a restored success', async () => {
+    const statusHistory = [];
+    const fixture = setup({ statusHistory });
+    const publish = fixture.api.status.getMockImplementation();
+    const read = fixture.api.statuses.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      if (status.description === CHECKING)
+        statusHistory.push(otherRun({ id: Math.max(999, ...statusHistory.map((s) => s.id)) + 1 }));
+      // The statuses cannot be read after the restore.
+      if (status.state === 'success')
+        fixture.api.statuses.mockImplementation(async (options) =>
+          options.per_page === 1 ? read(options) : Promise.reject(new Error('down')),
+        );
+      return publish(status);
+    });
+    fixture.api.comments.mockRejectedValue(new Error('API unavailable'));
+    await expect(fixture.run()).rejects.toThrow('API unavailable');
+    expect(states(fixture).at(-1)).toEqual([
+      'error',
+      'Unable to verify Codex review. Re-run this workflow.',
+    ]);
+  });
+
   it('fails instead of reading pages without end', async () => {
     const fixture = setup({ comments: [SUMMARY] });
     // A page of new statuses arrives before every read: each page shows only them.

@@ -578,12 +578,23 @@ async function updateReviewStatus({
     if (latest && isOwn(latest) && !isDecision(latest)) {
       const hidden = newest(statuses.filter(isOtherDecision));
       const ownDecision = newest(statuses.filter((status) => isOwn(status) && isDecision(status)));
-      if (hidden && keepable(hidden) && hidden.id > (ownDecision?.id ?? 0))
-        return publish({
+      if (hidden && keepable(hidden) && hidden.id > (ownDecision?.id ?? 0)) {
+        const restored = await publish({
           state: hidden.state,
           description: hidden.description,
           target_url: hidden.target_url,
         });
+        if (hidden.state !== 'success' || !restored) return restored;
+        // A decision another run published between the read above and this write is
+        // now hidden under the restored success, which it may reject: fail closed then,
+        // and when this run cannot check that, too.
+        const overwritten = await contextStatuses(latest.id).then(
+          (newer) =>
+            newer.some((status) => isOtherDecision(status) && status.id < restored.data.id),
+          () => true,
+        );
+        return overwritten ? publish(fallback) : restored;
+      }
     }
     return publish(fallback);
   };
