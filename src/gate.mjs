@@ -382,9 +382,11 @@ async function updateReviewStatus({
       return false;
     };
     for (;;) {
+      // The baseline comes first: a decision another run publishes after the PR snapshot
+      // below must count as newer than this round.
+      since = await latestStatusId();
       const latest = await getPull();
       if (!isCurrentPull(latest)) return;
-      since = await latestStatusId();
       let decision = skipDecision(latest);
       if (!decision) {
         if (!checking) {
@@ -394,9 +396,9 @@ async function updateReviewStatus({
         decision = await evaluate();
       }
       if (decision.changed && requester && requestReview && !decision.requested) {
-        // Only the run of the event that brought this head, or a manual run, asks for a
-        // review, so overlapping runs do not both ask. Evaluate once more right before
-        // asking: the review may have completed, or someone may have asked meanwhile.
+        // Only the runs of a few events ask (see runGate), so overlapping runs rarely both
+        // ask. Evaluate once more right before asking: the review may have completed, or
+        // someone may have asked meanwhile.
         decision = await evaluate();
         if (decision.changed && !decision.requested) {
           if (!(await isCurrent())) return;

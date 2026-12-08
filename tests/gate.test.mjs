@@ -580,6 +580,28 @@ describe('overlapping runs', () => {
     ]);
   });
 
+  it('sees a decision published right after it read the skip label', async () => {
+    const statusHistory = [];
+    const skipped = 'Codex review skipped by label skip-codex.';
+    const labelled = { ...PULL, labels: [{ name: 'skip-codex' }] };
+    const fixture = setup({ statusHistory, comments: [], skipLabels: ['skip-codex'] });
+    let reads = 0;
+    fixture.api.pull.mockImplementation(async () => {
+      if (++reads < 2) return { data: labelled };
+      if (reads === 2) {
+        // The label is removed and that run publishes right after this snapshot.
+        statusHistory.push(otherRun({ state: 'pending', description: WAITING }));
+        return { data: labelled };
+      }
+      return { data: PULL };
+    });
+    await fixture.run();
+    expect(states(fixture)).not.toContainEqual(['success', skipped]);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending', description: WAITING }),
+    );
+  });
+
   it('reads the skip label again when it evaluates again', async () => {
     const statusHistory = [];
     const skipped = 'Codex review skipped by label skip-codex.';
