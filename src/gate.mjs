@@ -469,8 +469,7 @@ async function updateReviewStatus({
     const decided = newest(statuses.filter(isDecision))?.id ?? since;
     return statuses.some(
       (status) =>
-        (currentOnly ? status.description === CHECKING : isStart(status)) &&
-        status.id > decided,
+        (currentOnly ? status.description === CHECKING : isStart(status)) && status.id > decided,
     );
   };
   // The id of this run's start status. Runs hand off in the order of their starts.
@@ -481,10 +480,7 @@ async function updateReviewStatus({
   // off to each other. A run without a start status of its own keeps waiting. A run of
   // an earlier version does not wait for the review, so this run never hands off to it.
   const handOff = async (since, read) => {
-    if (
-      ownStart === undefined ||
-      !(await otherStartedSince(Math.max(since, ownStart), read, true))
-    )
+    if (ownStart === undefined || !(await otherStartedSince(Math.max(since, ownStart), read, true)))
       return false;
     core.info('A newer run of the gate waits for the review.');
     return true;
