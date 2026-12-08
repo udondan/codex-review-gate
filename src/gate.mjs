@@ -582,16 +582,18 @@ async function updateReviewStatus({
             now,
           });
           if (startedAt === null) return;
-          if (await otherDecisionSince(since, decision)) {
+          const other = await otherDecisionSince(since, decision);
+          // Set before a retry, too: the later wait rounds compare from it.
+          waitFloor = comparedUpTo;
+          if (other) {
             checking = true;
             if (await nextRound()) continue;
             return;
           }
-          waitFloor = comparedUpTo;
         } else {
           // Every later wait round, too: a success another run published meanwhile must
           // not stay in place until the wait expires.
-          const other = await otherDecisionSince(waitFloor, decision);
+          const other = await otherDecisionSince(waitFloor ?? since, decision);
           waitFloor = comparedUpTo;
           if (other) {
             checking = true;

@@ -1389,6 +1389,35 @@ describe('optional review timeout', () => {
     expect(withdrawn).toBeLessThan(fixture.sleep.mock.invocationCallOrder[1]);
   });
 
+  it('keeps comparing in the wait after a conflict while it started the clock', async () => {
+    const statusHistory = [];
+    const fixture = timeoutSetup({ statusHistory });
+    const nextId = () => Math.max(...statusHistory.map((s) => s.id)) + 1;
+    const publish = fixture.api.status.getMockImplementation();
+    fixture.api.status.mockImplementation(async (status) => {
+      const response = await publish(status);
+      if (status.description === 'Codex review wait started (PR #3).')
+        statusHistory.push({ ...otherSuccess, id: nextId() });
+      return response;
+    });
+    const sleep = fixture.sleep.getMockImplementation();
+    fixture.sleep.mockImplementationOnce(async (ms) => {
+      statusHistory.push({ ...otherSuccess, id: nextId() });
+      return sleep(ms);
+    });
+    await fixture.run();
+    expect(gateStates(fixture)).toEqual([
+      ['pending', CHECKING_TEXT],
+      ['pending', 'Codex review wait started (PR #3).'],
+      ['pending', CHECKING_TEXT],
+      ['pending', CHECKING_TEXT],
+      ['success', 'Review wait expired after 12 min; no verified Codex review.'],
+    ]);
+    // The second success is withdrawn right after the sleep it was published in.
+    const withdrawn = fixture.api.status.mock.invocationCallOrder[3];
+    expect(withdrawn).toBeLessThan(fixture.sleep.mock.invocationCallOrder[1]);
+  });
+
   it.each([719_000, 720_000])(
     'does not pass before the persisted twelve-minute boundary (%i ms)',
     async (elapsed) => {
