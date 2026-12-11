@@ -1,6 +1,7 @@
 export const CODEX_BOT_ID = 199175422;
 export const ACTIONS_BOT_ID = 41898282;
 const SUMMARY_MARKER = '<!-- codex-pull-request-review-summary -->';
+const RECEIPT_MARKER = '<!-- codex-review-receipt:v1 -->';
 
 // This is Codex's observed GitHub summary format, not a public API contract.
 // Unknown formats must keep merging blocked until this parser is updated.
@@ -14,6 +15,30 @@ export function completedReview(body) {
   if (!match) return null;
   const completedAt = Date.parse(match[1]);
   return Number.isFinite(completedAt) ? { commit: match[2], completedAt } : null;
+}
+
+// Codex's observed comment for a review without findings. Like the summary, it is
+// no public API contract: an unknown format yields null and keeps merging blocked.
+export function cleanReceipt(body) {
+  if (!body?.startsWith(RECEIPT_MARKER)) return null;
+  // The verdict must be the headline, so a receipt that lists findings never passes.
+  const headline = body.slice(RECEIPT_MARKER.length).trim().split('\n')[0];
+  if (!/^Codex Review: Didn't find any major issues\./.test(headline)) return null;
+  const commits = [...body.matchAll(/^\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`\s*$/gm)];
+  return commits.length === 1 ? { commit: commits[0][1] } : null;
+}
+
+// Repository writers can edit someone else's comment. Verify its last editor too.
+async function editedByCodexOnly(github, nodeId) {
+  const { node } = await github.graphql(
+    `query($id: ID!) {
+      node(id: $id) {
+        ... on IssueComment { editor { ... on Bot { databaseId } } }
+      }
+    }`,
+    { id: nodeId },
+  );
+  return Boolean(node) && (node.editor === null || node.editor?.databaseId === CODEX_BOT_ID);
 }
 
 // Statuses belong to a commit, so two open PRs with the same head would share one.
@@ -100,18 +125,7 @@ export async function reviewDecision({
   const sameCommit = headSha.startsWith(review.commit);
   if (!sameCommit && !(acceptRebasedReviews && baseRef)) return waiting;
 
-  // Repository writers can edit someone else's comment. Verify its last editor too.
-  const { node } = await github.graphql(
-    `query($id: ID!) {
-      node(id: $id) {
-        ... on IssueComment { editor { ... on Bot { databaseId } } }
-      }
-    }`,
-    { id: summary.node_id },
-  );
-  if (!node || (node.editor !== null && node.editor?.databaseId !== CODEX_BOT_ID)) {
-    return waiting;
-  }
+  if (!(await editedByCodexOnly(github, summary.node_id))) return waiting;
   // Resolve the abbreviation through GitHub instead of trusting a prefix match alone.
   const { data: commit } = await github.rest.repos.getCommit({ owner, repo, ref: review.commit });
   const reviewedSha = commit.sha;
@@ -188,7 +202,19 @@ export async function reviewDecision({
       item.content === '+1' &&
       Date.parse(item.created_at) >= Math.floor(review.completedAt / 1000) * 1000,
   );
-  if (!submitted && !thumbsUp) return { ...waiting, retry: true };
+  // Codex may instead post a receipt comment naming the reviewed commit.
+  let receipt = false;
+  if (!submitted && !thumbsUp) {
+    for (const comment of comments) {
+      const found = comment.user?.id === CODEX_BOT_ID ? cleanReceipt(comment.body) : null;
+      if (!found || !reviewedSha.startsWith(found.commit)) continue;
+      if (await editedByCodexOnly(github, comment.node_id)) {
+        receipt = true;
+        break;
+      }
+    }
+  }
+  if (!submitted && !thumbsUp && !receipt) return { ...waiting, retry: true };
   return {
     state: 'success',
     description: rebased

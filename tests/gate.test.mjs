@@ -50,6 +50,18 @@ const REVIEW = {
   state: 'COMMENTED',
   submitted_at: '2026-09-14T21:09:47Z',
 };
+const RECEIPT = {
+  node_id: 'receipt-node',
+  user: BOT,
+  body: `<!-- codex-review-receipt:v1 -->
+
+Codex Review: Didn't find any major issues. Delightful!
+
+**Reviewed commit:** \`2db9380083\`
+
+<details> <summary>ℹ️ About Codex in GitHub</summary>
+</details>`,
+};
 const PULL = { state: 'open', base: { ref: 'dev' }, head: { sha: HEAD } };
 const REVIEW_REQUEST = { id: 91, user: { id: 123 }, body: '@codex review' };
 
@@ -310,6 +322,48 @@ describe('review evidence', () => {
     const fixture = setup();
     fixture.github.graphql.mockResolvedValue({ node: { editor: null } });
     expect(await fixture.decision()).toMatchObject({ state: 'success' });
+  });
+
+  it('accepts a clean-review receipt from Codex for the reviewed commit', async () => {
+    const fixture = setup({ comments: [SUMMARY, RECEIPT], reactions: [] });
+    expect(await fixture.decision()).toMatchObject({ state: 'success' });
+    expect(fixture.github.graphql).toHaveBeenCalledWith(expect.any(String), {
+      id: RECEIPT.node_id,
+    });
+  });
+
+  it.each([
+    ['for another commit', { ...RECEIPT, body: RECEIPT.body.replace('2db9380083', 'aa59380083') }],
+    ['by another user', { ...RECEIPT, user: { ...BOT, id: 123 } }],
+    ['with findings', { ...RECEIPT, body: RECEIPT.body.replace("Didn't find", 'Found') }],
+    [
+      'listing findings before the clean phrase',
+      {
+        ...RECEIPT,
+        body: RECEIPT.body.replace(
+          'Codex Review:',
+          'Codex Review: Found 1 issue.\n\nCodex Review:',
+        ),
+      },
+    ],
+    ['without its marker', { ...RECEIPT, body: RECEIPT.body.replace('receipt:v1', 'receipt:v2') }],
+    [
+      'naming two commits',
+      { ...RECEIPT, body: `${RECEIPT.body}\n**Reviewed commit:** \`2db9380083\`` },
+    ],
+  ])('keeps merging blocked with only a receipt %s', async (_name, receipt) => {
+    const fixture = setup({ comments: [SUMMARY, receipt], reactions: [] });
+    expect(await fixture.decision()).toMatchObject({ state: 'pending' });
+  });
+
+  it('rejects a receipt edited by someone else', async () => {
+    const fixture = setup({ comments: [SUMMARY, RECEIPT], reactions: [] });
+    fixture.github.graphql.mockImplementation((_query, { id }) =>
+      Promise.resolve({
+        node: { editor: id === RECEIPT.node_id ? {} : { databaseId: CODEX_BOT_ID } },
+      }),
+    );
+    expect(await fixture.decision()).toMatchObject({ state: 'pending' });
   });
 
   it('does not trust a matching prefix when GitHub resolves it to another full commit', async () => {
