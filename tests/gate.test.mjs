@@ -336,6 +336,16 @@ describe('review evidence', () => {
     ['for another commit', { ...RECEIPT, body: RECEIPT.body.replace('2db9380083', 'aa59380083') }],
     ['by another user', { ...RECEIPT, user: { ...BOT, id: 123 } }],
     ['with findings', { ...RECEIPT, body: RECEIPT.body.replace("Didn't find", 'Found') }],
+    [
+      'listing findings before the clean phrase',
+      {
+        ...RECEIPT,
+        body: RECEIPT.body.replace(
+          'Codex Review:',
+          'Codex Review: Found 1 issue.\n\nCodex Review:',
+        ),
+      },
+    ],
     ['without its marker', { ...RECEIPT, body: RECEIPT.body.replace('receipt:v1', 'receipt:v2') }],
     [
       'naming two commits',

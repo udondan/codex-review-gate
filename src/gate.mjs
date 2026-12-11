@@ -21,7 +21,9 @@ export function completedReview(body) {
 // no public API contract: an unknown format yields null and keeps merging blocked.
 export function cleanReceipt(body) {
   if (!body?.startsWith(RECEIPT_MARKER)) return null;
-  if (!body.includes("Didn't find any major issues")) return null;
+  // The verdict must be the headline, so a receipt that lists findings never passes.
+  const headline = body.slice(RECEIPT_MARKER.length).trim().split('\n')[0];
+  if (!/^Codex Review: Didn't find any major issues\./.test(headline)) return null;
   const commits = [...body.matchAll(/^\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`\s*$/gm)];
   return commits.length === 1 ? { commit: commits[0][1] } : null;
 }
